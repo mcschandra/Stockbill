@@ -1,6 +1,6 @@
 *.json
 *.bak
-stockbill.log*
+stockbill.log
 __pycache__/
 backups/
 .venv/
