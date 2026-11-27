@@ -1,0 +1,1 @@
+"""StockBill application modules."""
