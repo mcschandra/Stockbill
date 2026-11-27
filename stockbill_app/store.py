@@ -16,8 +16,9 @@ from qrcode.image.svg import SvgPathImage
 from .common import (
     APP_NAME, ACTIVITY_LOG_BACKUPS, ACTIVITY_LOG_MAX_BYTES, CENT, DEFAULT_SETTINGS,
     MILLI, PAY_METHODS, ApiError, application_data_dir, date_in_financial_year, dec,
-    financial_year_bounds, money, month_anniversary, now, qs, qty_round, status_for, text,
-    to_int, valid_upi_id,
+    financial_year_bounds, money, month_anniversary, normalize_email, now, password_digest,
+    pin_digest, qs, qty_round, status_for, text, to_int, valid_email, valid_password,
+    valid_pin, valid_upi_id,
 )
 
 
