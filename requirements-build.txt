@@ -1,2 +1,4 @@
--r requirements.txt
+
+de>=7.4.2,<9
 pyinstaller>=6.11,<7
+
