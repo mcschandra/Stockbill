@@ -1,19 +1,19 @@
 """HTTP API, request authentication, and server setup."""
-import io
 import json
 import re
 import secrets
 import socket
+import threading
+import time
 import traceback
 from datetime import datetime
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlencode, urlparse
-
-import qrcode
-from qrcode.image.svg import SvgPathImage
+from urllib.parse import parse_qs, urlparse
 
 from .common import (
-    APP_NAME, ApiError, normalize_email, now, qs, stored_password_matches,
+    APP_NAME, AUTH_LOCKOUT_SECONDS, AUTH_MAX_FAILURES, MAX_ACTIVE_SESSIONS,
+    SESSION_TTL_SECONDS, ApiError, dec, make_qr_svg, normalize_email, stored_password_matches,
     stored_pin_matches, text, valid_email, valid_password, valid_pin,
 )
 from .store import Store
@@ -43,6 +43,17 @@ def business_activity(method, path, result, store):
         )
     if path == "/api/expenses" and isinstance(result, dict):
         return "Expense recorded", f"{result.get('category', 'Other')}; amount {result.get('amount', 0):.2f}"
+    match = re.fullmatch(r"/api/expenses/(\d+)", path)
+    if match:
+        if method == "DELETE":
+            return "Expense deleted", f"Expense ID {match.group(1)}"
+        if isinstance(result, dict):
+            return "Expense updated", f"{result.get('category', 'Other')}; amount {result.get('amount', 0):.2f}"
+    if path == "/api/backup/restore" and isinstance(result, dict):
+        return "Backup restored", (
+            f"{result.get('products', 0)} items, {result.get('customers', 0)} customers, "
+            f"{result.get('invoices', 0)} invoices, {result.get('expenses', 0)} expenses"
+        )
     if path == "/api/products" and isinstance(result, dict):
         return "Item created", result.get("name", "")
     match = re.fullmatch(r"/api/products/(\d+)", path)
@@ -100,6 +111,9 @@ def build_routes(store):
         ("GET", r"/api/accounts", lambda m, q, b: store.accounts_summary(q)),
         ("GET", r"/api/expenses", lambda m, q, b: store.list_expenses(q)),
         ("POST", r"/api/expenses", lambda m, q, b: store.save_expense(b)),
+        ("PUT", r"/api/expenses/(\d+)", lambda m, q, b: store.save_expense(b, g(m))),
+        ("DELETE", r"/api/expenses/(\d+)", lambda m, q, b: store.delete_expense(g(m))),
+        ("POST", r"/api/backup/restore", lambda m, q, b: store.restore_backup(b)),
         ("GET", r"/api/products", lambda m, q, b: store.list_products()),
         ("POST", r"/api/products", lambda m, q, b: store.save_product(b)),
         ("PUT", r"/api/products/(\d+)", lambda m, q, b: store.save_product(b, g(m))),
@@ -126,9 +140,94 @@ def build_routes(store):
     ]
 
 
+class _SessionStore:
+    """Thread-safe in-memory session tokens with sliding expiration and bounded size."""
+    def __init__(self, ttl=SESSION_TTL_SECONDS, max_size=MAX_ACTIVE_SESSIONS):
+        self._ttl = ttl
+        self._max_size = max_size
+        self._tokens = {}
+        self._lock = threading.Lock()
+
+    def _prune(self, now_ts):
+        expired = [tok for tok, exp in self._tokens.items() if exp <= now_ts]
+        for tok in expired:
+            del self._tokens[tok]
+        if len(self._tokens) >= self._max_size:
+            oldest = sorted(self._tokens.items(), key=lambda item: item[1])[:len(self._tokens) - self._max_size + 1]
+            for tok, _ in oldest:
+                del self._tokens[tok]
+
+    def create(self):
+        token = secrets.token_urlsafe(32)
+        now_ts = time.monotonic()
+        with self._lock:
+            self._prune(now_ts)
+            self._tokens[token] = now_ts + self._ttl
+        return token
+
+    def verify(self, token):
+        if not token:
+            return False
+        now_ts = time.monotonic()
+        with self._lock:
+            exp = self._tokens.get(token)
+            if exp is None:
+                return False
+            if exp <= now_ts:
+                del self._tokens[token]
+                return False
+            self._tokens[token] = now_ts + self._ttl
+            return True
+
+    def discard(self, token):
+        with self._lock:
+            self._tokens.pop(token, None)
+
+    def clear(self):
+        with self._lock:
+            self._tokens.clear()
+
+
+class _AuthLimiter:
+    """Thread-safe per-IP login failure rate limiter with exponential backoff."""
+    def __init__(self, max_failures=AUTH_MAX_FAILURES, max_lockout=AUTH_LOCKOUT_SECONDS):
+        self._max_failures = max_failures
+        self._max_lockout = max_lockout
+        self._records = {}
+        self._lock = threading.Lock()
+
+    def check(self, scope, addr):
+        now_ts = time.monotonic()
+        with self._lock:
+            rec = self._records.get((scope, addr))
+            if not rec:
+                return
+            _, blocked_until = rec
+            if blocked_until > now_ts:
+                wait = max(1, int(blocked_until - now_ts))
+                raise ApiError(429, f"Too many failed attempts. Wait {wait} seconds and try again.")
+
+    def fail(self, scope, addr):
+        now_ts = time.monotonic()
+        with self._lock:
+            failures, _ = self._records.get((scope, addr), (0, 0.0))
+            failures += 1
+            blocked_until = 0.0
+            if failures >= self._max_failures:
+                delay = min(self._max_lockout, 15 * (2 ** (failures - self._max_failures)))
+                blocked_until = now_ts + delay
+            self._records[(scope, addr)] = (failures, blocked_until)
+
+    def reset(self, scope, addr):
+        with self._lock:
+            self._records.pop((scope, addr), None)
+
+
 def make_handler(store):
     routes = [(meth, re.compile(pat), fn) for meth, pat, fn in build_routes(store)]
-    desktop_sessions = set()
+    desktop_sessions = _SessionStore()
+    mobile_sessions = _SessionStore()
+    auth_limiter = _AuthLimiter()
     mobile_pin_state = {
         "salt": store.data["security"].get("mobile_pin_salt", ""),
         "hash": store.data["security"].get("mobile_pin_hash", ""),
@@ -172,6 +271,8 @@ def make_handler(store):
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
                 for k, v in (extra or {}).items():
                     self.send_header(k, v)
                 self.end_headers()
@@ -187,7 +288,18 @@ def make_handler(store):
                        "application/json; charset=utf-8")
 
         def _read_body(self):
-            length = int(self.headers.get("Content-Length") or 0)
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None or raw_len == "":
+                length = 0
+            else:
+                try:
+                    length = int(raw_len)
+                except ValueError:
+                    self.close_connection = True
+                    raise ApiError(400, "Invalid Content-Length header")
+            if length < 0:
+                self.close_connection = True
+                raise ApiError(400, "Invalid Content-Length header")
             if length > 5_000_000:
                 self.close_connection = True
                 raise ApiError(413, "Request is too large")
@@ -225,11 +337,13 @@ def make_handler(store):
                         return self._json(200, {"account_configured": account_configured()})
                     if method == "POST":
                         failure_category = "security"
+                        client_ip = self.client_address[0]
+                        auth_limiter.check("desktop", client_ip)
                         email = normalize_email(body.get("email"))
                         password = body.get("password", "")
                         with store.lock:
                             if not account_configured():
-                                if self.client_address[0] not in ("127.0.0.1", "::1"):
+                                if client_ip not in ("127.0.0.1", "::1"):
                                     raise ApiError(403, "Create the first account from the computer running StockBill")
                                 if not valid_email(email):
                                     raise ApiError(400, "Enter a valid email address")
@@ -249,13 +363,14 @@ def make_handler(store):
                                         security.get("account_password_hash", ""),
                                     )
                                 ):
+                                    auth_limiter.fail("desktop", client_ip)
                                     raise ApiError(401, "Incorrect email or password")
-                        session_token = secrets.token_urlsafe(32)
-                        desktop_sessions.add(session_token)
+                        auth_limiter.reset("desktop", client_ip)
+                        session_token = desktop_sessions.create()
                         store.info["account_email"] = email
                         store.log_activity(
                             "security", "Sign-in succeeded",
-                            f"Remote address {self.client_address[0]}", 200
+                            f"Remote address {client_ip}", 200
                         )
                         return self._json(200, {
                             "authenticated": True, "session_token": session_token,
@@ -267,23 +382,49 @@ def make_handler(store):
                         return self._json(200, {"pin_enabled": bool(mobile_pin_state["hash"])})
                     if method == "POST":
                         failure_category = "security"
+                        client_ip = self.client_address[0]
+                        auth_limiter.check("mobile", client_ip)
                         if not mobile_pin_state["hash"]:
                             raise ApiError(403, "Mobile billing access is not configured")
                         if not mobile_pin_matches(body.get("pin", "")):
+                            auth_limiter.fail("mobile", client_ip)
                             raise ApiError(401, "Incorrect mobile PIN")
+                        auth_limiter.reset("mobile", client_ip)
+                        mobile_token = mobile_sessions.create()
                         store.log_activity(
                             "security", "Mobile billing sign-in succeeded",
-                            f"Remote address {self.client_address[0]}", 200
+                            f"Remote address {client_ip}", 200
                         )
-                        return self._json(200, {"authenticated": True})
+                        return self._json(200, {"authenticated": True, "mobile_token": mobile_token})
                     raise ApiError(405, "Method not allowed")
                 if not path.startswith("/api/"):
                     raise ApiError(404, "Not found")
                 if path.startswith("/api/mobile/"):
                     failure_category = "security"
-                    if not mobile_pin_state["hash"] or not mobile_pin_matches(
-                            self.headers.get("X-Mobile-Pin") or ""):
+                    client_ip = self.client_address[0]
+                    mobile_token = self.headers.get("X-Mobile-Token") or ""
+                    legacy_pin = self.headers.get("X-Mobile-Pin") or ""
+                    if not mobile_pin_state["hash"]:
                         raise ApiError(401, "Mobile PIN required")
+                    if mobile_sessions.verify(mobile_token):
+                        pass
+                    elif legacy_pin:
+                        auth_limiter.check("mobile", client_ip)
+                        if not mobile_pin_matches(legacy_pin):
+                            auth_limiter.fail("mobile", client_ip)
+                            raise ApiError(401, "Mobile PIN required")
+                        auth_limiter.reset("mobile", client_ip)
+                    else:
+                        raise ApiError(401, "Mobile sign-in required")
+                    if path == "/api/mobile/logout":
+                        if method != "POST":
+                            raise ApiError(405, "Method not allowed")
+                        mobile_sessions.discard(mobile_token)
+                        store.log_activity(
+                            "security", "Mobile billing signed out",
+                            f"Remote address {client_ip}", 200
+                        )
+                        return self._json(200, {"logged_out": True})
                     query = parse_qs(url.query)
                     if method == "GET" and path == "/api/mobile/products":
                         products = store.list_products()
@@ -335,7 +476,7 @@ def make_handler(store):
                     failure_category = "security"
                     raise ApiError(401, "Create an account before accessing StockBill")
                 session_token = self.headers.get("X-Session-Token") or ""
-                if session_token not in desktop_sessions:
+                if not desktop_sessions.verify(session_token):
                     failure_category = "security"
                     raise ApiError(401, "Sign in required")
                 query = parse_qs(url.query)
@@ -372,9 +513,8 @@ def make_handler(store):
                                 raise ApiError(400, "New password and confirmation do not match")
                         email = store.update_account(body.get("email"), new_password)
                         store.info["account_email"] = email
-                        session_token = secrets.token_urlsafe(32)
                         desktop_sessions.clear()
-                        desktop_sessions.add(session_token)
+                        session_token = desktop_sessions.create()
                     store.log_activity("security", "Account updated", email, 200)
                     return self._json(200, {
                         "account_email": email, "session_token": session_token
@@ -383,13 +523,7 @@ def make_handler(store):
                     lan_url = store.info.get("lan_url")
                     if not lan_url:
                         raise ApiError(400, "Mobile access is unavailable when the server is bound to localhost")
-                    qr = qrcode.QRCode(box_size=8, border=4, error_correction=qrcode.constants.ERROR_CORRECT_M)
-                    qr.add_data(lan_url + "/mobile")
-                    qr.make(fit=True)
-                    image = qr.make_image(image_factory=SvgPathImage)
-                    output = io.BytesIO()
-                    image.save(output)
-                    return self._send(200, output.getvalue(), "image/svg+xml; charset=utf-8")
+                    return self._send(200, make_qr_svg(lan_url + "/mobile"), "image/svg+xml; charset=utf-8")
                 if path == "/api/mobile-pin":
                     failure_category = "security"
                     if method != "POST":
@@ -397,6 +531,7 @@ def make_handler(store):
                     if body.get("disable"):
                         store.disable_mobile_pin()
                         mobile_pin_state.update(salt="", hash="")
+                        mobile_sessions.clear()
                         store.info["mobile_pin_enabled"] = False
                         store.log_activity(
                             "security", "Mobile billing access disabled",
@@ -409,6 +544,7 @@ def make_handler(store):
                     store.update_mobile_pin(new_pin)
                     mobile_pin_state["salt"] = store.data["security"]["mobile_pin_salt"]
                     mobile_pin_state["hash"] = store.data["security"]["mobile_pin_hash"]
+                    mobile_sessions.clear()
                     store.info["mobile_pin_enabled"] = True
                     store.log_activity("security", "Mobile billing PIN updated", "", 200)
                     return self._json(200, {"mobile_pin_enabled": True})

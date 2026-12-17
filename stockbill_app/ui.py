@@ -98,8 +98,7 @@ button.row{cursor:pointer}button.row:hover{background:#F7FAF8}
 .cust{grid-template-columns:minmax(0,1fr) 150px 160px}
 .credit-row{grid-template-columns:minmax(0,1fr) minmax(260px,1fr) auto 90px}
 .invr{grid-template-columns:130px minmax(0,1fr) 150px 110px 90px}
-.expense-row{grid-template-columns:minmax(0,1fr) 170px 90px 130px}
-.expense-row{grid-template-columns:minmax(0,1fr) 170px 90px 130px}
+.expense-row{grid-template-columns:minmax(0,1fr) 170px 90px 120px auto}
 .expense-date{text-align:right}.expense-amount{text-align:right}
 .expense-note{grid-column:1/-1;font-size:13.5px}
 .upi-qr{display:flex;align-items:center;gap:16px;padding:14px;border:1px solid var(--line);border-radius:12px;background:#fff}
@@ -241,8 +240,8 @@ dialog::backdrop{background:rgba(10,30,36,.55)}
   .credit-row .credit-total{grid-area:total}.credit-row .r-act{grid-area:actions}
   .invr{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"n t" "c s" "d d"}
   .invr .a{grid-area:n}.invr .b{grid-area:c}.invr .c{grid-area:d}.invr .d{grid-area:t;text-align:right}.invr .e{grid-area:s;justify-self:end}
-    .expense-row{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"main date" "method amount" "note note"}
-    .expense-row .r-main{grid-area:main}.expense-row .expense-date{grid-area:date}.expense-row .expense-method{grid-area:method}.expense-row .expense-amount{grid-area:amount}.expense-row .expense-note{grid-area:note}
+    .expense-row{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"main date" "method amount" "note note" "actions actions"}
+    .expense-row .r-main{grid-area:main}.expense-row .expense-date{grid-area:date}.expense-row .expense-method{grid-area:method}.expense-row .expense-amount{grid-area:amount}.expense-row .expense-note{grid-area:note}.expense-row .r-act{grid-area:actions;justify-content:flex-start}
   dialog{margin:auto 0 0;width:100%;max-width:100%;border-radius:16px 16px 0 0;max-height:94vh}
   dialog.wide{width:100%}
   .two{grid-template-columns:1fr 1fr}
@@ -566,7 +565,13 @@ document.addEventListener('click', e => {
 });
 document.addEventListener('submit', e => {
   const f = e.target.closest('form[data-form]'); if (!f) return;
-  e.preventDefault(); if (forms[f.dataset.form]) guard(forms[f.dataset.form](f));
+  e.preventDefault();
+  if (!forms[f.dataset.form]) return;
+  const submitBtn = f.querySelector('button:not([type="button"])');
+  if (submitBtn) submitBtn.disabled = true;
+  guard(Promise.resolve(forms[f.dataset.form](f)).finally(() => {
+    if (submitBtn) submitBtn.disabled = false;
+  }));
 });
 document.addEventListener('input', e => { const k = e.target.dataset && e.target.dataset.in; if (k && inputs[k]) inputs[k](e.target, e); });
 document.addEventListener('change', e => { const k = e.target.dataset && e.target.dataset.ch; if (k && changes[k]) changes[k](e.target, e); });
@@ -596,6 +601,7 @@ async function loadAll() {
 }
 
 /* ---------- navigation ---------- */
+const PAY_METHODS = ['Cash', 'UPI', 'Card', 'Bank', 'Other'];
 const VIEWS = {
   dashboard: {label: 'Home', icon: 'home'},
   products: {label: 'Items', icon: 'box'}, customers: {label: 'Customers', icon: 'users'},
@@ -683,7 +689,11 @@ function renderNav() {
 }
 actions.go = el => { closeModal(); location.hash = '#/' + el.dataset.to; };
 actions.close = () => closeModal();
-actions.logout = () => {
+actions.logout = el => {
+  if (el && el.dataset && el.dataset.kb === '1') {
+    delete el.dataset.kb;
+    if (!confirm('Log out of StockBill?')) return;
+  }
   return api('/logout', {method: 'POST', body: {}}).catch(err => {
     toast(`Could not record sign out: ${err.message}`, 'err');
   }).finally(() => {
@@ -710,7 +720,8 @@ async function render() {
   try {
     const html = await fn();
     if (token !== renderToken) return;
-    $('#main').innerHTML = financialYearControl() + html;
+    const showFy = ['dashboard', 'invoices', 'accounts'].includes(S.view);
+    $('#main').innerHTML = (showFy ? financialYearControl() : '') + html;
     if (S.view === 'settings' && S.settingsSection === 'mobile') loadMobileAccessQr();
     if (S.view === 'billing') { renderPosList(); renderBill(); }
     if (S.view === 'invoices') refreshInvoiceList();
@@ -808,8 +819,10 @@ document.addEventListener('keydown', e => {
     const button = candidates.find(el => !el.disabled && !el.hidden && el.getClientRects().length);
     if (!button && !shortcut.global) continue;
     e.preventDefault();
-    if (button) button.click();
-    else guard(actions[action]());
+    if (button) {
+      if (action === 'logout') button.dataset.kb = '1';
+      button.click();
+    } else guard(actions[action]());
     return;
   }
   if (e.key !== 'Enter' || e.target.id !== 'pos-q') return;
@@ -880,7 +893,7 @@ function renderBill() {
       <div class="grand"><dt>Total</dt><dd id="t-grand">${fmtMoney(c.grand)}</dd></div></dl>
     <div class="pay">
       <div class="chips" role="group" aria-label="Payment method">
-        ${[['Cash', 'Cash'], ['UPI', 'UPI'], ['credit', 'Credit']].map(([m, t]) =>
+        ${PAY_METHODS.map(m => [m, m]).concat([['credit', 'Credit']]).map(([m, t]) =>
           `<button class="chip ${(m === 'credit' ? cur.mode === 'credit' : cur.mode !== 'credit' && cur.method === m) ? 'on' : ''}" data-act="transaction-method" data-method="${m}">${t}</button>`).join('')}</div>
       ${cur.method === 'UPI' && cur.mode !== 'credit' ? `<div class="upi-qr" aria-live="polite">
         <img id="upi-qr-image" alt="UPI payment QR for ${esc(fmtMoney(cur.mode === 'part' ? num(cur.amount) : c.grand))}" hidden>
@@ -912,7 +925,6 @@ function refreshTotals() {
     if (amount) amount.textContent = `Scan to pay ${fmtMoney(S.pay.mode === 'part' ? num(S.pay.amount) : c.grand)}`;
   }
 }
-const lineInput = key => (el, e) => { const l = S.cart[+el.dataset.i]; if (!l) return; l[key] = Math.max(0, num(el.value)); saveCart(); refreshTotals(); };
 inputs.qty = (el, e) => { const l = S.cart[+el.dataset.i]; if (!l) return; l.qty = Math.max(0, num(el.value)); clampQty(l); saveCart(); refreshTotals(); };
 inputs.paid = el => { S.pay.amount = el.value; refreshUpiQr(num(S.pay.amount)); };
 inputs.notes = el => { S.pay.notes = el.value; };
@@ -945,6 +957,16 @@ actions['save-bill'] = async el => {
   }
   const c = calcCart();
   const paid = S.pay.mode === 'full' ? c.grand : (S.pay.mode === 'credit' ? 0 : num(S.pay.amount));
+  if (S.pay.mode === 'part' && !(paid > 0 && paid <= c.grand)) {
+    toast('Enter a part-payment amount above zero and no more than the total', 'err');
+    $('[data-in="paid"]')?.focus();
+    return;
+  }
+  if (paid < c.grand && !customer) {
+    toast('Choose a saved customer for an unpaid or part-paid bill', 'err');
+    $('[data-ch="cust"]')?.focus();
+    return;
+  }
   el.disabled = true;
   try {
     const inv = await api('/invoices', {method: 'POST', body: {
@@ -988,7 +1010,7 @@ function productForm(p) {
   const isNew = !p; p = p || {name: '', sku: '', category: '', unit: 'pcs', price: '', cost: '', tax_rate: 0, low_stock: 0};
   openModal(isNew ? 'Add item' : 'Edit item', `<form data-form="product" class="stack"><input type="hidden" name="id" value="${p.id || ''}">
     ${field('Name', 'name', p.name, 'required autofocus maxlength="120"')}
-    <div class="two">${field('SKU or barcode', 'sku', isNew ? '' : p.sku, 'placeholder="Auto if blank"')}${field('Category', 'category', p.category, 'list="cats"')}</div>
+    <div class="two">${field('SKU or barcode', 'sku', isNew ? '' : p.sku, isNew ? 'placeholder="Auto if blank"' : 'required maxlength="40"')}${field('Category', 'category', p.category, 'list="cats"')}</div>
     <datalist id="cats">${[...new Set(S.products.map(x => x.category).filter(Boolean))].map(c => `<option value="${esc(c)}">`).join('')}</datalist>
     <div class="two">${field('Selling price', 'price', p.price, 'required inputmode="decimal"')}${field('Cost price', 'cost', p.cost, 'inputmode="decimal"')}</div>
     <div class="two">${field('Tax rate (%)', 'tax_rate', p.tax_rate, 'inputmode="decimal"')}${field('Unit', 'unit', p.unit, 'list="units" maxlength="12"')}</div>
@@ -1004,9 +1026,12 @@ forms.product = async f => {
 };
 actions['del-product'] = async el => {
   if (!confirm('Delete this item? If it appears on past bills it will be archived instead.')) return;
-  const r = await api('/products/' + el.dataset.id, {method: 'DELETE'});
-  S.cart = S.cart.filter(l => l.product_id !== +el.dataset.id); saveCart();
-  closeModal(); await refreshProducts(); toast(r.archived ? 'Item archived because it is on past bills' : 'Item deleted', 'ok'); render();
+  el.disabled = true;
+  try {
+    const r = await api('/products/' + el.dataset.id, {method: 'DELETE'});
+    S.cart = S.cart.filter(l => l.product_id !== +el.dataset.id); saveCart();
+    closeModal(); await refreshProducts(); toast(r.archived ? 'Item archived because it is on past bills' : 'Item deleted', 'ok'); render();
+  } finally { el.disabled = false; }
 };
 actions.stock = async el => {
   const p = S.products.find(x => x.id === +el.dataset.id); if (!p) return;
@@ -1071,7 +1096,10 @@ forms.customer = async f => {
 };
 actions['del-customer'] = async el => {
   if (!confirm('Delete this customer?')) return;
-  await api('/customers/' + el.dataset.id, {method: 'DELETE'}); closeModal(); await refreshCustomers(); toast('Customer deleted', 'ok'); render();
+  el.disabled = true;
+  try {
+    await api('/customers/' + el.dataset.id, {method: 'DELETE'}); closeModal(); await refreshCustomers(); toast('Customer deleted', 'ok'); render();
+  } finally { el.disabled = false; }
 };
 
 /* ================= INVOICES ================= */
@@ -1166,17 +1194,20 @@ actions['pay-inv'] = () => {
   openModal('Record payment', `<form data-form="pay" class="stack"><p class="muted">${esc(inv.number)}, total due <b class="num">${fmtMoney(inv.total_due)}</b> (bill principal ${fmtMoney(inv.balance)}, interest ${fmtMoney(inv.interest_balance)})</p>
     <p class="muted">Payments reduce bill principal first, then accrued interest.</p>
     ${field('Amount received', 'amount', inv.total_due, 'required inputmode="decimal" autofocus')}
-    <label class="f"><span>Paid by</span><select name="method">${['Cash', 'UPI'].map(m => `<option>${m}</option>`).join('')}</select></label>
+    <label class="f"><span>Paid by</span><select name="method">${PAY_METHODS.map(m => `<option>${m}</option>`).join('')}</select></label>
     <button class="btn">Save payment</button></form>`);
 };
 forms.pay = async f => {
   const inv = await api(`/invoices/${S.current.id}/payments`, {method: 'POST', body: Object.fromEntries(new FormData(f))});
   await refreshCustomers(); toast('Payment saved', 'ok'); showInvoice(inv); if (S.view === 'invoices') refreshInvoiceList(); else if (S.view === 'customers') render();
 };
-actions['void-inv'] = async () => {
+actions['void-inv'] = async el => {
   if (!confirm(`Void ${S.current.number}? The items go back into stock and the bill stops counting in your sales.`)) return;
-  const inv = await api(`/invoices/${S.current.id}/void`, {method: 'POST', body: {}});
-  await Promise.all([refreshProducts(), refreshCustomers()]); toast('Bill voided', 'ok'); showInvoice(inv); render();
+  el.disabled = true;
+  try {
+    const inv = await api(`/invoices/${S.current.id}/void`, {method: 'POST', body: {}});
+    await Promise.all([refreshProducts(), refreshCustomers()]); toast('Bill voided', 'ok'); showInvoice(inv); render();
+  } finally { el.disabled = false; }
 };
 
 /* ================= SETTINGS ================= */
@@ -1244,7 +1275,8 @@ async function vSettings() {
     <div class="card stack"><h2>Your data</h2>
       <p class="muted">Everything is stored in one JSON file on the computer running StockBill. A copy is also kept each day in a backups folder next to it.</p>
       <p style="overflow-wrap:anywhere"><b>Data file:</b> ${esc(i.data_file || '')}</p>
-      <div class="chips"><button class="btn ghost" data-act="dl-backup">Download backup</button><button class="btn ghost" data-act="dl-csv">Download invoices CSV</button></div></div>
+      <div class="chips"><button class="btn ghost" data-act="dl-backup">Download backup</button><button class="btn ghost" data-act="dl-csv">Download invoices CSV</button><button class="btn ghost" data-act="restore-backup">Restore backup</button></div>
+      <input type="file" id="restore-file" accept=".json,application/json" hidden></div>
     <div class="card stack"><h2>WhatsApp Web</h2>
       <p class="muted">Link this browser using WhatsApp's official QR code. Open WhatsApp Web, scan the QR code with WhatsApp on your phone, then use the reminder links on customer and invoice bills. Messages open as drafts for you to review and send.</p>
       <p><a class="btn ghost" href="https://web.whatsapp.com/" target="_blank" rel="noopener noreferrer">Open WhatsApp Web to scan QR</a></p></div>
@@ -1256,7 +1288,7 @@ async function vSettings() {
       <h3>Connection and scanning</h3><p class="muted">Keep StockBill running while using another device. If the QR link does not connect, confirm both devices are on the same trusted Wi-Fi and that the computer firewall allows StockBill's port. HTTP does not encrypt passwords, PINs, or business data; use HTTPS on networks you do not trust. Camera scanning requires HTTPS and a supported browser; SKU search and keyboard-style scanners also work without camera access.</p></div>
     <div class="card stack"><h2>Support</h2>
       <p class="muted">Contact Chandra for StockBill support.</p>
-      <p><a class="btn ghost" href="tel:+9182395594">Call 9182395594</a> <a class="btn ghost" href="https://wa.me/9182395594" target="_blank" rel="noopener noreferrer">Message on WhatsApp</a></p></div>
+      <p><a class="btn ghost" href="tel:+919182395594">Call 9182395594</a> <a class="btn ghost" href="https://wa.me/919182395594" target="_blank" rel="noopener noreferrer">Message on WhatsApp</a></p></div>
     </section>
       </div>
     </div>`;
@@ -1307,14 +1339,38 @@ forms['mobile-pin'] = async f => {
   toast('Mobile billing PIN saved', 'ok');
   render();
 };
-actions['disable-mobile-billing'] = async () => {
+actions['disable-mobile-billing'] = async el => {
   if (!confirm('Disable access to the mobile billing page?')) return;
-  await api('/mobile-pin', {method: 'POST', body: {disable: true}});
-  S.info.mobile_pin_enabled = false;
-  toast('Mobile billing access disabled', 'ok');
-  render();
+  el.disabled = true;
+  try {
+    await api('/mobile-pin', {method: 'POST', body: {disable: true}});
+    S.info.mobile_pin_enabled = false;
+    toast('Mobile billing access disabled', 'ok');
+    render();
+  } finally { el.disabled = false; }
 };
 actions['dl-backup'] = () => download('/export/backup.json', `stockbill-backup-${new Date().toISOString().slice(0, 10)}.json`);
+actions['restore-backup'] = () => {
+  const input = $('#restore-file');
+  if (!input) return;
+  input.value = '';
+  input.onchange = async () => {
+    const file = input.files && input.files[0];
+    if (!file) return;
+    if (!confirm('Restore data from this backup file? Your current items, customers, invoices, expenses, and shop settings will be replaced (a .bak copy is saved first).')) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      const res = await api('/backup/restore', {method: 'POST', body: parsed});
+      S.cart = []; saveCart();
+      await loadAll();
+      toast(`Backup restored (${res.invoices} invoices, ${res.products} items)`, 'ok');
+      render();
+    } catch (err) {
+      toast(err.message || 'Could not restore backup', 'err');
+    }
+  };
+  input.click();
+};
 /* ================= ACCOUNTS ================= */
 async function vAccounts() {
   const [summary, expenses] = await Promise.all([
@@ -1388,19 +1444,41 @@ function expenseRows() {
     <div class="r-main"><b>${esc(expense.category)}</b><span class="muted">${esc(expense.party || 'No payee')}${expense.reference ? ' · ' + esc(expense.reference) : ''}</span></div>
     <span class="muted expense-date">${fmtDate(expense.date)}</span><span class="expense-method">${esc(expense.method)}</span>
     <b class="num expense-amount">${fmtMoney(expense.amount)}</b>
+    <div class="r-act"><button class="btn ghost sm" data-act="edit-expense" data-id="${expense.id}">Edit</button></div>
     ${expense.notes ? `<span class="muted expense-note">${esc(expense.notes)}</span>` : ''}</div>`).join('');
 }
 inputs.eq = el => { S.q.expenses = el.value; const list = $('#expense-list'); if (list) list.innerHTML = expenseRows(); };
-actions['new-expense'] = () => openModal('Record expense', `<form data-form="expense" class="stack">
-    <div class="two">${field('Amount', 'amount', '', 'required inputmode="decimal" autofocus')}
-      <label class="f"><span>Category</span><select name="category">${['Rent', 'Utilities', 'Salaries', 'Transport', 'Supplies', 'Marketing', 'Repairs', 'Taxes & fees', 'Other'].map(c => `<option>${c}</option>`).join('')}</select></label></div>
-    <div class="two">${field('Paid to', 'party', '', 'maxlength="120"')}${field('Reference', 'reference', '', 'maxlength="60" placeholder="Receipt or transaction ID"')}</div>
-    <label class="f"><span>Paid by</span><select name="method">${['Cash', 'UPI', 'Card', 'Bank', 'Other'].map(method => `<option>${method}</option>`).join('')}</select></label>
-    ${field('Note', 'notes', '', 'maxlength="240"')}
-    <div class="dlg-actions"><button class="btn">Save expense</button><button type="button" class="btn ghost" data-act="close">Cancel</button></div></form>`);
+function expenseForm(expense) {
+  const isNew = !expense;
+  expense = expense || {amount: '', category: 'Rent', party: '', reference: '', method: 'Cash', notes: ''};
+  const cats = ['Rent', 'Utilities', 'Salaries', 'Transport', 'Supplies', 'Marketing', 'Repairs', 'Taxes & fees', 'Other'];
+  if (expense.category && !cats.includes(expense.category)) cats.unshift(expense.category);
+  openModal(isNew ? 'Record expense' : 'Edit expense', `<form data-form="expense" class="stack">
+    <input type="hidden" name="id" value="${expense.id || ''}">
+    <div class="two">${field('Amount', 'amount', expense.amount, 'required inputmode="decimal" autofocus')}
+      <label class="f"><span>Category</span><select name="category">${cats.map(c => `<option ${c === expense.category ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label></div>
+    <div class="two">${field('Paid to', 'party', expense.party, 'maxlength="120"')}${field('Reference', 'reference', expense.reference, 'maxlength="60" placeholder="Receipt or transaction ID"')}</div>
+    <label class="f"><span>Paid by</span><select name="method">${PAY_METHODS.map(method => `<option ${method === expense.method ? 'selected' : ''}>${method}</option>`).join('')}</select></label>
+    ${field('Note', 'notes', expense.notes, 'maxlength="240"')}
+    <div class="dlg-actions"><button class="btn">Save expense</button><button type="button" class="btn ghost" data-act="close">Cancel</button>
+      ${isNew ? '' : `<button type="button" class="btn danger push" data-act="del-expense" data-id="${expense.id}">Delete</button>`}</div></form>`);
+}
+actions['new-expense'] = () => expenseForm();
+actions['edit-expense'] = el => expenseForm((S.expenses || []).find(e => e.id === +el.dataset.id));
+actions['del-expense'] = async el => {
+  if (!confirm('Delete this expense?')) return;
+  el.disabled = true;
+  try {
+    await api('/expenses/' + el.dataset.id, {method: 'DELETE'});
+    closeModal(); toast('Expense deleted', 'ok');
+    if (S.view === 'accounts') render();
+  } finally { el.disabled = false; }
+};
 forms.expense = async f => {
-  await api('/expenses', {method: 'POST', body: Object.fromEntries(new FormData(f))});
-  closeModal(); toast('Expense recorded', 'ok');
+  const d = Object.fromEntries(new FormData(f));
+  const id = d.id; delete d.id;
+  await api(id ? '/expenses/' + id : '/expenses', {method: id ? 'PUT' : 'POST', body: d});
+  closeModal(); toast(id ? 'Expense updated' : 'Expense recorded', 'ok');
   if (S.view === 'accounts') render();
 };
 actions['dl-expenses'] = () => download('/export/expenses.csv' + financialYearQuery(), 'expenses.csv');
@@ -1447,7 +1525,7 @@ h1{font-size:21px;margin:0}h2{font-size:17px;margin:0 0 10px}.muted{color:#687b7
 .head{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}.brand small{display:block;color:#687b7f;font-weight:500}
 .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.product,.line{border:1px solid #e0e7e4;border-radius:9px;padding:11px;background:white;color:inherit;text-align:left}
 .product{display:flex;flex-direction:column;gap:4px;min-height:92px}.product:disabled{opacity:.5}.product small,.line small{color:#687b7f}
-.line{display:grid;grid-template-columns:1fr auto;gap:7px;margin-bottom:8px}.steps{display:flex;align-items:center;gap:8px}.steps button{min-width:42px;padding:6px}.steps b{min-width:26px;text-align:center}
+.line{display:grid;grid-template-columns:1fr auto;gap:7px;margin-bottom:8px}.steps{display:flex;align-items:center;gap:6px}.steps button{min-width:42px;padding:6px}.steps input{width:64px;min-height:40px;padding:4px;text-align:center}
 .chips{display:flex;gap:8px}.chips button{flex:1;background:#eef3f1;color:#18343b;border:1px solid #d4dedb}.chips button.on{background:#14303a;color:white}
 .total{display:flex;justify-content:space-between;padding:10px 0;font-weight:800;font-size:18px;border-top:1px solid #e0e7e4}
 .primary{width:100%;background:#f2a900;color:#18343b}.notice{padding:10px;background:#fff1d6;border-radius:8px}.error{color:#a52828}.qr{display:flex;align-items:center;gap:12px}.qr img{width:120px;height:120px}
@@ -1496,13 +1574,14 @@ h1{font-size:21px;margin:0}h2{font-size:17px;margin:0 0 10px}.muted{color:#687b7
 <script>
 (() => {
   const $ = selector => document.querySelector(selector);
-  const state = {pin:'',products:[],customers:[],settings:{},cart:[],customer:'',method:'Cash',part:false,qrUrl:'',qrRequest:0,scanStream:null,scanFrame:0,scanner:null,scanning:false};
+  const state = {token:'',products:[],customers:[],settings:{},cart:[],customer:'',method:'Cash',part:false,qrUrl:'',qrRequest:0,scanStream:null,scanFrame:0,scanner:null,scanning:false};
   const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+  const roundQty = q => Math.round(Number(q || 0) * 1000) / 1000;
   const money = value => `${state.settings.currency || '₹'}${Number(value || 0).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})}`;
   async function request(path, options={}) {
     const headers = {};
     if (options.body !== undefined) headers['Content-Type'] = 'application/json';
-    if (state.pin) headers['X-Mobile-Pin'] = state.pin;
+    if (state.token) headers['X-Mobile-Token'] = state.token;
     const response = await fetch(`/api/mobile${path}`, {
       method: options.method || 'GET', headers,
       body: options.body === undefined ? undefined : JSON.stringify(options.body)
@@ -1510,17 +1589,20 @@ h1{font-size:21px;margin:0}h2{font-size:17px;margin:0 0 10px}.muted{color:#687b7
     const contentType = response.headers.get('Content-Type') || '';
     if (!response.ok) {
       const detail = contentType.includes('application/json') ? await response.json() : {};
-      if (response.status === 401 && state.pin) logout(detail.error || 'Mobile session expired. Sign in again.');
+      if (response.status === 401 && state.token) logout(detail.error || 'Mobile session expired. Sign in again.', false);
       throw new Error(detail.error || 'Request failed.');
     }
     return contentType.includes('image/') ? response.blob() : response.json();
   }
   function message(text, error=false) { $('#status').textContent = text; $('#status').className = error ? 'error' : 'muted'; }
-  function logout(text='') {
+  function logout(text='', notify=true) {
+    if (notify && state.token) {
+      fetch('/api/mobile/logout', {method:'POST', headers:{'Content-Type':'application/json','X-Mobile-Token':state.token}, body:'{}'}).catch(() => {});
+    }
     stopScanner();
     state.qrRequest += 1;
     if (state.qrUrl) URL.revokeObjectURL(state.qrUrl);
-    state.qrUrl = ''; state.pin = ''; $('#pin').value = '';
+    state.qrUrl = ''; state.token = ''; $('#pin').value = '';
     $('#app').hidden = true; $('#login').hidden = false; $('#login-error').textContent = text;
   }
   function total() {
@@ -1567,7 +1649,8 @@ h1{font-size:21px;margin:0}h2{font-size:17px;margin:0 0 10px}.muted{color:#687b7
     $('#cart').innerHTML = state.cart.length ? state.cart.map((item,index) => `<div class="line">
       <div><b>${esc(item.name)}</b><br><small>${money(item.price)} each</small></div>
       <div class="steps"><button type="button" data-qty="minus" data-index="${index}" aria-label="Decrease ${esc(item.name)}">−</button>
-      <b>${item.qty}</b><button type="button" data-qty="plus" data-index="${index}" aria-label="Increase ${esc(item.name)}">+</button></div>
+      <input type="number" step="any" min="0" inputmode="decimal" data-qty-input="${index}" value="${item.qty}" aria-label="Quantity for ${esc(item.name)}">
+      <button type="button" data-qty="plus" data-index="${index}" aria-label="Increase ${esc(item.name)}">+</button></div>
       </div>`).join('') : '<p class="muted">Add an item to start a bill.</p>';
     $('#total').textContent = money(total());
     $('#part-toggle').hidden = state.method === 'Credit';
@@ -1586,8 +1669,15 @@ h1{font-size:21px;margin:0}h2{font-size:17px;margin:0 0 10px}.muted{color:#687b7
   }
   function addItem(item) {
     const line = state.cart.find(row => row.id === item.id);
-    if (line) line.qty += 1;
-    else state.cart.push({id:item.id,product_id:item.id,name:item.name,sku:item.sku,unit:item.unit,qty:1,price:item.price,tax_rate:item.tax_rate,stock:item.stock});
+    const inCart = line ? line.qty : 0;
+    let add = 1;
+    if (!state.settings.allow_negative_stock) {
+      const left = roundQty(item.stock - inCart);
+      if (left <= 0) return message(`Only ${roundQty(item.stock)} ${item.unit} of ${item.name} in stock.`, true);
+      add = Math.min(1, left);
+    }
+    if (line) line.qty = roundQty(line.qty + add);
+    else state.cart.push({id:item.id,product_id:item.id,name:item.name,sku:item.sku,unit:item.unit,qty:add,price:item.price,tax_rate:item.tax_rate,stock:item.stock});
     $('#search').value = ''; renderProducts(); renderCart(); message('');
     $('#search').focus();
   }
@@ -1680,8 +1770,8 @@ h1{font-size:21px;margin:0}h2{font-size:17px;margin:0 0 10px}.muted{color:#687b7
       const response = await fetch('/api/mobile/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin:$('#pin').value})});
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || 'Sign-in failed.');
-      state.pin = $('#pin').value; await load();
-    } catch (error) { state.pin = ''; $('#login-error').textContent = error.message; }
+      state.token = data.mobile_token || ''; $('#pin').value = ''; await load();
+    } catch (error) { state.token = ''; $('#login-error').textContent = error.message; }
   });
   $('#search').addEventListener('input', renderProducts);
   $('#scan-toggle').addEventListener('click', () => {
@@ -1704,12 +1794,34 @@ h1{font-size:21px;margin:0}h2{font-size:17px;margin:0 0 10px}.muted{color:#687b7
   $('#cart').addEventListener('click', event => {
     const button = event.target.closest('[data-qty]');
     if (!button) return;
-    const item = state.cart[Number(button.dataset.index)];
+    const index = Number(button.dataset.index);
+    const item = state.cart[index];
     if (!item) return;
     if (button.dataset.qty === 'plus') {
-      if (!state.settings.allow_negative_stock && item.qty >= item.stock) return message(`Only ${item.stock} ${item.unit} of ${item.name} in stock.`, true);
-      item.qty += 1;
-    } else if (--item.qty <= 0) state.cart.splice(Number(button.dataset.index),1);
+      if (!state.settings.allow_negative_stock && item.qty >= item.stock) return message(`Only ${roundQty(item.stock)} ${item.unit} of ${item.name} in stock.`, true);
+      item.qty = roundQty(item.qty + 1);
+      if (!state.settings.allow_negative_stock && item.qty > item.stock) item.qty = roundQty(item.stock);
+    } else {
+      item.qty = roundQty(item.qty - 1);
+      if (item.qty <= 0) state.cart.splice(index, 1);
+    }
+    renderCart();
+  });
+  $('#cart').addEventListener('change', event => {
+    const input = event.target.closest('[data-qty-input]');
+    if (!input) return;
+    const index = Number(input.dataset.qtyInput);
+    const item = state.cart[index];
+    if (!item) return;
+    const parsed = roundQty(input.value);
+    if (!(parsed > 0)) {
+      state.cart.splice(index, 1);
+    } else if (!state.settings.allow_negative_stock && parsed > item.stock) {
+      item.qty = roundQty(item.stock);
+      message(`Only ${roundQty(item.stock)} ${item.unit} of ${item.name} in stock.`, true);
+    } else {
+      item.qty = parsed;
+    }
     renderCart();
   });
   document.querySelectorAll('[data-pay]').forEach(button => button.addEventListener('click', () => {
@@ -1738,9 +1850,11 @@ h1{font-size:21px;margin:0}h2{font-size:17px;margin:0 0 10px}.muted{color:#687b7
       $('#customer').focus(); return message('Add a phone number to the selected customer before billing.', true);
     }
     if (state.part && !(paidNow() > 0 && paidNow() <= total())) return message('Enter an amount above zero and no more than the bill total.', true);
+    if ((state.method === 'Credit' || (state.part && paidNow() < total())) && !customer) {
+      $('#customer').focus(); return message('Select a saved customer for an unpaid or part-paid transaction.', true);
+    }
     const button = event.currentTarget; button.disabled = true;
     try {
-      const amount = total();
       const invoice = await request('/invoices',{method:'POST',body:{
         customer_id:state.customer || null, paid:state.method === 'Credit' ? 0 : paidNow(),
         payment_method:state.method, notes:$('#note').value,

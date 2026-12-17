@@ -87,12 +87,12 @@ For Windows executable builds, Python 3.8 or newer and PyInstaller are also requ
 
 ### Windows
 
-Create a virtual environment and install the runtime dependency:
+Create a virtual environment and install the runtime dependency (or install from `requirements-build.txt` if you also plan to build the executable):
 
 ```powershell
 cd C:\path\to\Stockbill
 py -3 -m venv .venv
-.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe -m pip install "qrcode>=7.4.2,<9"
 ```
 
 Start the application:
@@ -109,7 +109,7 @@ The server opens `http://localhost:8000` in the default browser.
 cd /path/to/Stockbill
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
+python -m pip install "qrcode>=7.4.2,<9"
 python stockbill.py
 ```
 
@@ -255,7 +255,7 @@ StockBill.exe --data "D:\Business\StockBill\data.json"
 
 In the application:
 
-- **Settings > Data & integrations** provides a full JSON backup download
+- **Settings > Data & integrations** provides a full JSON backup download and backup restore
 - Invoice exports are available as UTF-8 CSV with a BOM for Excel compatibility
 - Expense exports are available as CSV
 - Daily JSON snapshots are maintained in the `backups` folder
@@ -292,7 +292,8 @@ Stockbill/
 │   ├── store.py                 # JSON persistence and business operations
 │   ├── web.py                   # Authentication, mobile routes, and HTTP API
 │   └── ui.py                    # Embedded desktop and mobile browser pages
-├── requirements.txt             # Runtime dependency
+├── tests/
+│   └── test_stockbill.py        # Unit and HTTP API tests
 ├── requirements-build.txt       # Runtime plus PyInstaller dependencies
 ├── package_windows.bat          # Windows executable build script
 ├── BUILDING.md                  # Windows build instructions
@@ -332,8 +333,9 @@ Stop the server and make a data backup before changing account information. Reco
 
 ## Security notes
 
-- Desktop pages require an account session
-- Mobile billing requires a separate PIN
+- Desktop pages require an account session token (12-hour idle expiration)
+- Mobile billing requires a separate PIN and issues a mobile session token
+- Failed desktop and mobile sign-in attempts are rate-limited per client IP
 - Passwords and PINs are stored as salted PBKDF2 hashes
 - Browser sessions are in memory and are lost when the server process restarts
 - Plain HTTP sends business data and authentication data without encryption

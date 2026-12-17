@@ -2,11 +2,15 @@
 import calendar
 import hashlib
 import hmac
+import io
 import os
 import re
 import sys
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+import qrcode
+from qrcode.image.svg import SvgPathImage
 
 
 APP_NAME = "StockBill"
@@ -15,6 +19,10 @@ MILLI = Decimal("0.001")
 PAY_METHODS = ("Cash", "UPI", "Card", "Bank", "Other")
 ACTIVITY_LOG_MAX_BYTES = 2_000_000
 ACTIVITY_LOG_BACKUPS = 5
+SESSION_TTL_SECONDS = 12 * 3600
+MAX_ACTIVE_SESSIONS = 128
+AUTH_MAX_FAILURES = 5
+AUTH_LOCKOUT_SECONDS = 300
 
 
 def application_data_dir():
@@ -186,5 +194,27 @@ def month_anniversary(day, months):
     month = month_index % 12 + 1
     return day.replace(year=year, month=month, day=min(day.day, calendar.monthrange(year, month)[1]))
 
+
 def qs(query, key, default=""):
     return (query.get(key) or [default])[0]
+
+
+def make_qr_svg(data):
+    """Render arbitrary text/URI data as a UTF-8 SVG QR code."""
+    qr = qrcode.QRCode(box_size=8, border=4, error_correction=qrcode.constants.ERROR_CORRECT_M)
+    qr.add_data(data)
+    qr.make(fit=True)
+    image = qr.make_image(image_factory=SvgPathImage)
+    output = io.BytesIO()
+    image.save(output)
+    return output.getvalue()
+
+
+def apply_private_permissions(path, is_dir=False):
+    """Restrict local data/log files to owner-only on POSIX platforms."""
+    if os.name == "nt":
+        return
+    try:
+        os.chmod(path, 0o700 if is_dir else 0o600)
+    except OSError:
+        pass

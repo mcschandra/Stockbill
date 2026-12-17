@@ -3,29 +3,30 @@ import csv
 import io
 import json
 import os
+import re
 import secrets
 import shutil
 import sys
 import threading
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
-
-import qrcode
-from qrcode.image.svg import SvgPathImage
+from urllib.parse import urlencode
 
 from .common import (
     APP_NAME, ACTIVITY_LOG_BACKUPS, ACTIVITY_LOG_MAX_BYTES, CENT, DEFAULT_SETTINGS,
-    MILLI, PAY_METHODS, ApiError, application_data_dir, date_in_financial_year, dec,
-    financial_year_bounds, money, month_anniversary, normalize_email, now, password_digest,
-    pin_digest, qs, qty_round, status_for, text, to_int, valid_email, valid_password,
-    valid_pin, valid_upi_id,
+    MILLI, PAY_METHODS, ApiError, apply_private_permissions, date_in_financial_year, dec,
+    financial_year_bounds, make_qr_svg, money, month_anniversary, normalize_email, now,
+    password_digest, pin_digest, qs, qty_round, status_for, text, to_int, valid_email,
+    valid_password, valid_pin, valid_upi_id,
 )
 
 
 class Store:
     def __init__(self, path):
         self.path = os.path.abspath(path)
-        self.log_path = os.path.join(application_data_dir(), "stockbill.log")
+        data_dir = os.path.dirname(self.path)
+        os.makedirs(data_dir, exist_ok=True)
+        self.log_path = os.path.join(data_dir, "stockbill.log")
         self.lock = threading.RLock()
         self.info = {}
         self.data = self._load()
@@ -72,6 +73,11 @@ class Store:
         data.setdefault("security", fresh["security"])
         for key, value in fresh["security"].items():
             data["security"].setdefault(key, value)
+        # Preserve settlement status of legacy invoices that lack a snapshotted interest_rate.
+        for inv in data["invoices"]:
+            if isinstance(inv, dict) and "interest_rate" not in inv:
+                if inv.get("status") == "paid" and not inv.get("interest_accrued"):
+                    inv["interest_rate"] = 0.0
         return data
 
     # -- persistence ------------------------------------------------------- #
@@ -82,10 +88,12 @@ class Store:
                 return
             folder = os.path.join(os.path.dirname(self.path), "backups")
             os.makedirs(folder, exist_ok=True)
+            apply_private_permissions(folder, is_dir=True)
             base = os.path.splitext(os.path.basename(self.path))[0]
             target = os.path.join(folder, f"{base}-{datetime.now():%Y-%m-%d}.json")
             if not os.path.exists(target):
                 shutil.copy2(self.path, target)
+                apply_private_permissions(target)
             old = sorted(f for f in os.listdir(folder) if f.startswith(base + "-"))
             for name in old[:-30]:
                 os.remove(os.path.join(folder, name))
@@ -99,10 +107,14 @@ class Store:
             json.dump(data, f, indent=2, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())
+        apply_private_permissions(tmp)
         if os.path.exists(self.path):
             self._snapshot()
-            shutil.copy2(self.path, self.path + ".bak")
+            bak_path = self.path + ".bak"
+            shutil.copy2(self.path, bak_path)
+            apply_private_permissions(bak_path)
         os.replace(tmp, self.path)
+        apply_private_permissions(self.path)
 
     def _commit(self):
         try:
@@ -134,6 +146,7 @@ class Store:
                     f.write(encoded)
                     f.flush()
                     os.fsync(f.fileno())
+                apply_private_permissions(self.log_path)
         except OSError as e:
             print(f"Warning: could not write developer log {self.log_path}: {e}", file=sys.stderr)
 
@@ -198,13 +211,7 @@ class Store:
                 "cu": "INR",
                 "tn": "StockBill payment",
             })
-            qr = qrcode.QRCode(box_size=8, border=4, error_correction=qrcode.constants.ERROR_CORRECT_M)
-            qr.add_data(payment_uri)
-            qr.make(fit=True)
-            image = qr.make_image(image_factory=SvgPathImage)
-            output = io.BytesIO()
-            image.save(output)
-            return output.getvalue()
+            return make_qr_svg(payment_uri)
 
     def update_account(self, email, password=None):
         email = normalize_email(email)
@@ -300,6 +307,8 @@ class Store:
                     self._log_stock(prod, opening, "Opening stock")
             else:
                 prod = self._find("products", pid, "Item")
+                if "sku" in p and not sku:
+                    raise ApiError(400, "SKU cannot be blank")
                 if sku:
                     prod["sku"] = sku
                 prod.update(fields)  # stock is only changed through stock adjustments
@@ -347,25 +356,29 @@ class Store:
             return rows[:limit]
 
     # -- customers --------------------------------------------------------- #
+    def _customer_rows(self, recalc=True):
+        due, principal_due, interest_due, bills = {}, {}, {}, {}
+        for inv in self.data["invoices"]:
+            if recalc:
+                self._recalc(inv)
+            cid = inv["customer_id"]
+            if cid is None:
+                continue
+            bills[cid] = bills.get(cid, 0) + 1
+            if inv["status"] != "void":
+                due[cid] = due.get(cid, Decimal(0)) + Decimal(str(inv["total_due"]))
+                principal_due[cid] = principal_due.get(cid, Decimal(0)) + Decimal(str(inv["principal_balance"]))
+                interest_due[cid] = interest_due.get(cid, Decimal(0)) + Decimal(str(inv["interest_balance"]))
+        return [{**c, "due": float(money(due.get(c["id"], Decimal(0)))),
+                 "principal_due": float(money(principal_due.get(c["id"], Decimal(0)))),
+                 "interest_due": float(money(interest_due.get(c["id"], Decimal(0)))),
+                 "credit_interest_monthly": self.data["settings"].get("credit_interest_monthly", 0),
+                 "bills": bills.get(c["id"], 0)}
+                for c in self.data["customers"]]
+
     def list_customers(self):
         with self.lock:
-            due, principal_due, interest_due, bills = {}, {}, {}, {}
-            for inv in self.data["invoices"]:
-                self._recalc(inv)
-                cid = inv["customer_id"]
-                if cid is None:
-                    continue
-                bills[cid] = bills.get(cid, 0) + 1
-                if inv["status"] != "void":
-                    due[cid] = due.get(cid, Decimal(0)) + Decimal(str(inv["total_due"]))
-                    principal_due[cid] = principal_due.get(cid, Decimal(0)) + Decimal(str(inv["principal_balance"]))
-                    interest_due[cid] = interest_due.get(cid, Decimal(0)) + Decimal(str(inv["interest_balance"]))
-            return [{**c, "due": float(due.get(c["id"], 0)),
-                     "principal_due": float(principal_due.get(c["id"], 0)),
-                     "interest_due": float(interest_due.get(c["id"], 0)),
-                     "credit_interest_monthly": self.data["settings"].get("credit_interest_monthly", 0),
-                     "bills": bills.get(c["id"], 0)}
-                    for c in self.data["customers"]]
+            return self._customer_rows(recalc=True)
 
     def save_customer(self, p, cid=None):
         with self.lock:
@@ -413,21 +426,30 @@ class Store:
             Decimal(0),
         )
         paid = sum((Decimal(str(payment["amount"])) for payment in payments), Decimal(0))
+        inv["paid"] = float(money(paid))
+        inv["interest_paid"] = float(money(interest_paid))
+        if inv.get("status") == "void":
+            inv["principal_balance"] = 0.0
+            inv["interest_accrued"] = 0.0
+            inv["interest_balance"] = 0.0
+            inv["balance"] = 0.0
+            inv["total_due"] = 0.0
+            return
         principal_balance = max(Decimal(0), money(grand - principal_paid))
         interest_accrued = self._interest_accrued(inv)
         interest_balance = max(Decimal(0), money(interest_accrued - interest_paid))
-        inv["paid"] = float(money(paid))
         inv["principal_balance"] = float(principal_balance)
         inv["interest_accrued"] = float(interest_accrued)
-        inv["interest_paid"] = float(money(interest_paid))
         inv["interest_balance"] = float(interest_balance)
         inv["balance"] = float(principal_balance)
         inv["total_due"] = float(money(principal_balance + interest_balance))
-        if inv["status"] != "void":
-            inv["status"] = status_for(grand + interest_accrued, paid)
+        inv["status"] = status_for(grand + interest_accrued, paid)
 
     def _interest_accrued(self, inv, as_of=None):
-        rate = Decimal(str(self.data["settings"].get("credit_interest_monthly", 0)))
+        raw_rate = inv.get("interest_rate")
+        if raw_rate is None:
+            raw_rate = self.data["settings"].get("credit_interest_monthly", 0)
+        rate = Decimal(str(raw_rate))
         if rate <= 0 or not inv.get("customer_id") or inv.get("status") == "void":
             return Decimal(0)
         issue_date = datetime.strptime(inv["date"][:10], "%Y-%m-%d").date()
@@ -497,15 +519,11 @@ class Store:
                     raise ApiError(400, "Discounts cannot be changed while billing")
                 if price < 0:
                     raise ApiError(400, "Price cannot be negative")
-                if not 0 <= pct <= 100:
-                    raise ApiError(400, "Discount must be between 0 and 100")
                 rate = Decimal(str(prod["tax_rate"]))
                 gross = money(qty * price)
-                disc = money(gross * pct / 100)
-                taxable = gross - disc
+                taxable = gross
                 tax = money(taxable * rate / 100)
                 gross_t += gross
-                disc_t += disc
                 taxable_t += taxable
                 tax_t += tax
                 need[prod["id"]] = need.get(prod["id"], Decimal(0)) + qty
@@ -513,7 +531,7 @@ class Store:
                     "product_id": prod["id"], "sku": prod["sku"], "name": prod["name"],
                     "unit": prod["unit"], "qty": float(qty), "price": float(price),
                     "unit_cost": float(money(Decimal(str(prod["cost"])))),
-                    "discount_pct": float(pct), "discount": float(disc),
+                    "discount_pct": 0.0, "discount": 0.0,
                     "tax_rate": float(rate), "taxable": float(taxable),
                     "tax": float(tax), "total": float(taxable + tax),
                 })
@@ -538,6 +556,8 @@ class Store:
             if mobile and p.get("payment_method") in ("Cash", "UPI") and grand > 0 and paid == 0:
                 raise ApiError(400, "Use Credit for a transaction with no upfront payment")
             paid = min(paid, grand)
+            if paid < grand and customer is None:
+                raise ApiError(400, "Choose a saved customer for an unpaid or part-paid bill")
             # 4) apply
             n = self._next("invoice")
             stamp = now()
@@ -558,7 +578,11 @@ class Store:
                 "tax_total": float(tax_t),
                 "round_off": float(grand - raw_total),
                 "grand_total": float(grand),
-                "payments": [{"date": stamp, "amount": float(paid), "method": method}] if paid > 0 else [],
+                "interest_rate": float(st.get("credit_interest_monthly", 0)),
+                "payments": [{
+                    "date": stamp, "amount": float(paid), "method": method,
+                    "principal_amount": float(paid), "interest_amount": 0.0,
+                }] if paid > 0 else [],
                 "paid": 0.0, "balance": 0.0, "status": "unpaid",
                 "notes": text(p.get("notes"), 200),
             }
@@ -617,6 +641,7 @@ class Store:
             inv["status"] = "void"
             inv["voided_at"] = now()
             inv["void_reason"] = text(p.get("reason"), 120)
+            self._recalc(inv)
             self._commit()
             return inv
 
@@ -644,15 +669,13 @@ class Store:
             return inv
 
     # -- bookkeeping ------------------------------------------------------ #
-    def save_expense(self, p):
+    def save_expense(self, p, eid=None):
         with self.lock:
             amount = money(dec(p.get("amount"), "Amount"))
             if amount <= 0:
                 raise ApiError(400, "Amount must be more than zero")
             method = p.get("method") if p.get("method") in PAY_METHODS else "Cash"
-            expense = {
-                "id": self._next("expense"),
-                "date": now(),
+            fields = {
                 "category": text(p.get("category"), 60) or "Other",
                 "party": text(p.get("party"), 120),
                 "reference": text(p.get("reference"), 60),
@@ -660,9 +683,21 @@ class Store:
                 "method": method,
                 "notes": text(p.get("notes"), 240),
             }
-            self.data["expenses"].append(expense)
+            if eid is None:
+                expense = {"id": self._next("expense"), "date": now(), **fields}
+                self.data["expenses"].append(expense)
+            else:
+                expense = self._find("expenses", eid, "Expense")
+                expense.update(fields)
             self._commit()
             return expense
+
+    def delete_expense(self, eid):
+        with self.lock:
+            expense = self._find("expenses", eid, "Expense")
+            self.data["expenses"].remove(expense)
+            self._commit()
+            return {"deleted": True}
 
     def list_expenses(self, q):
         with self.lock:
@@ -676,33 +711,44 @@ class Store:
         with self.lock:
             q = q or {}
             year = financial_year_bounds(qs(q, "financial_year", "all"))
+            for inv in self.data["invoices"]:
+                self._recalc(inv)
             selected = [inv for inv in self.data["invoices"]
                         if date_in_financial_year(inv["date"], year)]
-            for inv in selected:
-                self._recalc(inv)
             live = [inv for inv in selected if inv["status"] != "void"]
             expenses = [e for e in self.data["expenses"]
                         if date_in_financial_year(e["date"], year)]
-            net_sales = round(sum(inv["subtotal"] - inv["discount_total"] for inv in live), 2)
-            cogs = float(round(sum((
-                money(Decimal(str(line["unit_cost"])) * Decimal(str(line["qty"])))
-                for inv in live for line in inv["items"] if "unit_cost" in line
-            ), Decimal(0)), 2))
-            uncosted_sales = round(sum(
-                line["taxable"] for inv in live for line in inv["items"] if "unit_cost" not in line
-            ), 2)
+            net_sales_d = sum(
+                (Decimal(str(inv["subtotal"])) - Decimal(str(inv["discount_total"])) for inv in live),
+                Decimal(0),
+            )
+            cogs_d = sum(
+                (money(Decimal(str(line["unit_cost"])) * Decimal(str(line["qty"])))
+                 for inv in live for line in inv["items"] if "unit_cost" in line),
+                Decimal(0),
+            )
+            uncosted_sales_d = sum(
+                (Decimal(str(line["taxable"])) for inv in live for line in inv["items"] if "unit_cost" not in line),
+                Decimal(0),
+            )
             cash_in_by_method, cash_out_by_method = {}, {}
+            collected_d = Decimal(0)
             for inv in self.data["invoices"]:
                 if inv["status"] == "void":
                     continue
                 for payment in inv.get("payments", []):
                     if date_in_financial_year(payment["date"], year):
+                        amt = Decimal(str(payment["amount"]))
+                        collected_d += amt
                         method = payment.get("method", "Other")
-                        cash_in_by_method[method] = cash_in_by_method.get(method, 0) + payment["amount"]
+                        cash_in_by_method[method] = cash_in_by_method.get(method, Decimal(0)) + amt
+            spent_d = Decimal(0)
             for expense in expenses:
+                amt = Decimal(str(expense["amount"]))
+                spent_d += amt
                 method = expense.get("method", "Other")
-                cash_out_by_method[method] = cash_out_by_method.get(method, 0) + expense["amount"]
-            customers = self.list_customers()
+                cash_out_by_method[method] = cash_out_by_method.get(method, Decimal(0)) + amt
+            customers = self._customer_rows(recalc=False)
             credit_customers = [{
                 "id": customer["id"], "name": customer["name"], "phone": customer["phone"],
                 "principal_due": customer["principal_due"], "interest_due": customer["interest_due"],
@@ -710,27 +756,27 @@ class Store:
                 "total_due": customer["due"],
             } for customer in customers if customer["due"] > 0]
             credit_customers.sort(key=lambda customer: customer["total_due"], reverse=True)
-            collected = round(sum(
-                payment["amount"] for inv in self.data["invoices"] if inv["status"] != "void"
-                for payment in inv["payments"]
-                if date_in_financial_year(payment["date"], year)
-            ), 2)
-            spent = round(sum(e["amount"] for e in expenses), 2)
+            receivables_d = sum((Decimal(str(inv["total_due"])) for inv in live), Decimal(0))
+            tax_billed_d = sum((Decimal(str(inv["tax_total"])) for inv in live), Decimal(0))
+            net_sales = float(money(net_sales_d))
+            cogs = float(money(cogs_d))
+            collected = float(money(collected_d))
+            spent = float(money(spent_d))
             return {
                 "year_collected": collected,
                 "year_expenses": spent,
-                "year_net_cash": round(collected - spent, 2),
-                "receivables": round(sum(inv["total_due"] for inv in live), 2),
-                "year_tax_billed": round(sum(inv["tax_total"] for inv in live), 2),
+                "year_net_cash": float(money(collected_d - spent_d)),
+                "receivables": float(money(receivables_d)),
+                "year_tax_billed": float(money(tax_billed_d)),
                 "year_expense_count": len(expenses),
                 "net_sales": net_sales,
                 "cost_of_goods_sold": cogs,
-                "gross_profit": round(net_sales - cogs, 2),
-                "uncosted_sales": uncosted_sales,
+                "gross_profit": float(money(net_sales_d - cogs_d)),
+                "uncosted_sales": float(money(uncosted_sales_d)),
                 "income_statement_expenses": spent,
-                "net_operating_profit": round(net_sales - cogs - spent, 2),
-                "cash_in_by_method": {method: round(amount, 2) for method, amount in cash_in_by_method.items()},
-                "cash_out_by_method": {method: round(amount, 2) for method, amount in cash_out_by_method.items()},
+                "net_operating_profit": float(money(net_sales_d - cogs_d - spent_d)),
+                "cash_in_by_method": {method: float(money(amount)) for method, amount in cash_in_by_method.items()},
+                "cash_out_by_method": {method: float(money(amount)) for method, amount in cash_out_by_method.items()},
                 "credit_customers": credit_customers,
             }
 
@@ -768,7 +814,7 @@ class Store:
             live = [i for i in selected if i["status"] != "void"]
 
             def total(rows):
-                return round(sum(i["grand_total"] for i in rows), 2)
+                return float(money(sum((Decimal(str(i["grand_total"])) for i in rows), Decimal(0))))
 
             week = []
             for back in range(6, -1, -1):
@@ -780,24 +826,27 @@ class Store:
             top = {}
             for inv in live:
                 for li in inv["items"]:
-                    row = top.setdefault(li["name"], {"name": li["name"], "qty": 0.0, "revenue": 0.0, "unit": li["unit"]})
-                    row["qty"] += li["qty"]
-                    row["revenue"] += li["total"]
+                    row = top.setdefault(li["name"], {"name": li["name"], "qty": Decimal(0), "revenue": Decimal(0), "unit": li["unit"]})
+                    row["qty"] += Decimal(str(li["qty"]))
+                    row["revenue"] += Decimal(str(li["total"]))
             top_rows = sorted(top.values(), key=lambda r: r["revenue"], reverse=True)[:5]
             for r in top_rows:
-                r["qty"], r["revenue"] = round(r["qty"], 3), round(r["revenue"], 2)
+                r["qty"], r["revenue"] = float(qty_round(r["qty"])), float(money(r["revenue"]))
 
             active = [p for p in self.data["products"] if p["active"]]
             low = sorted((p for p in active if p["stock"] <= p["low_stock"]), key=lambda p: p["stock"])
+            stock_cost = float(money(sum((Decimal(str(p["stock"])) * Decimal(str(p["cost"])) for p in active), Decimal(0))))
+            stock_retail = float(money(sum((Decimal(str(p["stock"])) * Decimal(str(p["price"])) for p in active), Decimal(0))))
+            outstanding = float(money(sum((Decimal(str(i["total_due"])) for i in live), Decimal(0))))
             return {
                 "today_sales": total([i for i in live if i["date"].startswith(today)]),
                 "today_count": sum(1 for i in live if i["date"].startswith(today)),
                 "month_sales": total([i for i in live if i["date"].startswith(month)]),
                 "year_sales": total(live),
                 "year_count": len(live),
-                "outstanding": round(sum(i["total_due"] for i in live), 2),
-                "stock_cost": round(sum(p["stock"] * p["cost"] for p in active), 2),
-                "stock_retail": round(sum(p["stock"] * p["price"] for p in active), 2),
+                "outstanding": outstanding,
+                "stock_cost": stock_cost,
+                "stock_retail": stock_retail,
                 "item_count": len(active),
                 "week": week,
                 "low_stock": [{"id": p["id"], "name": p["name"], "stock": p["stock"],
@@ -845,3 +894,41 @@ class Store:
     def backup_json(self):
         with self.lock:
             return json.dumps(self.data, indent=2, ensure_ascii=False).encode("utf-8")
+
+    def restore_backup(self, payload):
+        """Validate a JSON backup payload and replace business data while keeping current security credentials."""
+        if not isinstance(payload, dict):
+            raise ApiError(400, "Backup must be a JSON object")
+        required_lists = ("products", "customers", "invoices", "stock_log", "expenses")
+        for key in required_lists:
+            if key not in payload or not isinstance(payload[key], list) or not all(isinstance(x, dict) for x in payload[key]):
+                raise ApiError(400, f"Backup is missing a valid '{key}' list")
+        if not isinstance(payload.get("settings"), dict) or not isinstance(payload.get("counters"), dict):
+            raise ApiError(400, "Backup is missing valid 'settings' or 'counters'")
+        with self.lock:
+            fresh = self._fresh()
+            restored = {
+                "version": payload.get("version", 1),
+                "counters": {k: to_int(payload["counters"].get(k, v), f"Counter '{k}'") for k, v in fresh["counters"].items()},
+                "settings": {**fresh["settings"], **payload["settings"]},
+                # Keep current login credentials and mobile PIN so active access isn't unexpectedly locked out.
+                "security": dict(self.data["security"]),
+                "products": payload["products"],
+                "customers": payload["customers"],
+                "invoices": payload["invoices"],
+                "stock_log": payload["stock_log"],
+                "expenses": payload["expenses"],
+            }
+            for inv in restored["invoices"]:
+                if "interest_rate" not in inv and inv.get("status") == "paid" and not inv.get("interest_accrued"):
+                    inv["interest_rate"] = 0.0
+                self._recalc(inv)
+            self.data = restored
+            self._commit()
+            return {
+                "restored": True,
+                "products": len(restored["products"]),
+                "customers": len(restored["customers"]),
+                "invoices": len(restored["invoices"]),
+                "expenses": len(restored["expenses"]),
+            }

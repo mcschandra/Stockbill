@@ -64,6 +64,7 @@ def main():
         server = Server((args.host, args.port), make_handler(store))
         if args.tls_cert:
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.minimum_version = ssl.TLSVersion.TLSv1_2
             tls.load_cert_chain(args.tls_cert, args.tls_key)
             server.socket = tls.wrap_socket(server.socket, server_side=True)
     except ssl.SSLError as e:
