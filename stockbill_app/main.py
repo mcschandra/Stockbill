@@ -58,6 +58,7 @@ def main():
         "lan_url": f"{scheme}://{ip}:{args.port}" if ip else None,
         "account_email": store.data["security"].get("account_email", ""),
         "mobile_pin_enabled": bool(store.data["security"]["mobile_pin_hash"]),
+        "recovery_key_configured": store.has_recovery_key(),
     }
 
     try:

@@ -335,13 +335,17 @@ def make_handler(store):
                     return self._send(200, icon, "image/svg+xml")
                 if path == "/api/login":
                     if method == "GET":
-                        return self._json(200, {"account_configured": account_configured()})
+                        return self._json(200, {
+                            "account_configured": account_configured(),
+                            "recovery_key_configured": store.has_recovery_key(),
+                        })
                     if method == "POST":
                         failure_category = "security"
                         client_ip = self.client_address[0]
                         auth_limiter.check("desktop", client_ip)
                         email = normalize_email(body.get("email"))
                         password = body.get("password", "")
+                        created_recovery_key = None
                         with store.lock:
                             if not account_configured():
                                 if client_ip not in ("127.0.0.1", "::1"):
@@ -353,6 +357,8 @@ def make_handler(store):
                                 if body.get("confirm_password") != password:
                                     raise ApiError(400, "Password and confirmation do not match")
                                 store.update_account(email, password)
+                                created_recovery_key = store.rotate_recovery_key()
+                                store.info["recovery_key_configured"] = True
                             else:
                                 security = store.data["security"]
                                 if (
@@ -373,11 +379,52 @@ def make_handler(store):
                             "security", "Sign-in succeeded",
                             f"Remote address {client_ip}", 200
                         )
-                        return self._json(200, {
+                        payload = {
                             "authenticated": True, "session_token": session_token,
                             "account_email": email,
-                        })
+                        }
+                        if created_recovery_key is not None:
+                            payload["recovery_key"] = created_recovery_key
+                        return self._json(200, payload)
                     raise ApiError(405, "Method not allowed")
+                if path == "/api/reset-password":
+                    failure_category = "security"
+                    if method != "POST":
+                        raise ApiError(405, "Method not allowed")
+                    client_ip = self.client_address[0]
+                    auth_limiter.check("desktop", client_ip)
+                    if client_ip not in ("127.0.0.1", "::1"):
+                        raise ApiError(403, "Reset your password from the computer running StockBill")
+                    email = normalize_email(body.get("email"))
+                    recovery_key = body.get("recovery_key", "")
+                    new_password = body.get("new_password", "")
+                    with store.lock:
+                        if not account_configured():
+                            raise ApiError(400, "No account has been created yet")
+                        if not store.has_recovery_key():
+                            raise ApiError(400, "No recovery key is set for this account")
+                        security = store.data["security"]
+                        if email != security.get("account_email") or not store.verify_recovery_key(recovery_key):
+                            auth_limiter.fail("desktop", client_ip)
+                            raise ApiError(401, "Incorrect email or recovery key")
+                        if not valid_password(new_password):
+                            raise ApiError(400, "New password must be 8 to 256 characters")
+                        if body.get("confirm_password") != new_password:
+                            raise ApiError(400, "New password and confirmation do not match")
+                        store.update_account(email, new_password)
+                        next_recovery_key = store.rotate_recovery_key()
+                        store.info["account_email"] = email
+                        store.info["recovery_key_configured"] = True
+                        desktop_sessions.clear()
+                        session_token = desktop_sessions.create()
+                    auth_limiter.reset("desktop", client_ip)
+                    store.log_activity("security", "Password reset with recovery key", email, 200)
+                    return self._json(200, {
+                        "authenticated": True,
+                        "session_token": session_token,
+                        "account_email": email,
+                        "recovery_key": next_recovery_key,
+                    })
                 if path == "/api/mobile/login":
                     if method == "GET":
                         return self._json(200, {"pin_enabled": bool(mobile_pin_state["hash"])})
@@ -519,6 +566,26 @@ def make_handler(store):
                     store.log_activity("security", "Account updated", email, 200)
                     return self._json(200, {
                         "account_email": email, "session_token": session_token
+                    })
+                if path == "/api/recovery-key":
+                    failure_category = "security"
+                    if method != "POST":
+                        raise ApiError(405, "Method not allowed")
+                    with store.lock:
+                        security = store.data["security"]
+                        current_password = body.get("current_password", "")
+                        if not stored_password_matches(
+                            current_password,
+                            security.get("account_password_salt", ""),
+                            security.get("account_password_hash", ""),
+                        ):
+                            raise ApiError(401, "Current password is incorrect")
+                        recovery_key = store.rotate_recovery_key()
+                        store.info["recovery_key_configured"] = True
+                    store.log_activity("security", "Recovery key generated", store.info.get("account_email", ""), 200)
+                    return self._json(200, {
+                        "recovery_key": recovery_key,
+                        "recovery_key_configured": True,
                     })
                 if method == "GET" and path == "/api/mobile-access-qr":
                     lan_url = store.info.get("lan_url")

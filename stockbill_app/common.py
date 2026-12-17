@@ -5,6 +5,7 @@ import hmac
 import io
 import os
 import re
+import secrets
 import sys
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -23,6 +24,7 @@ SESSION_TTL_SECONDS = 12 * 3600
 MAX_ACTIVE_SESSIONS = 128
 AUTH_MAX_FAILURES = 5
 AUTH_LOCKOUT_SECONDS = 300
+RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
 def application_data_dir():
@@ -218,3 +220,15 @@ def apply_private_permissions(path, is_dir=False):
         os.chmod(path, 0o700 if is_dir else 0o600)
     except OSError:
         pass
+
+
+def generate_recovery_key():
+    """Generate a 16-character one-time recovery key grouped as XXXX-XXXX-XXXX-XXXX."""
+    raw = "".join(secrets.choice(RECOVERY_ALPHABET) for _ in range(16))
+    return "-".join(raw[i:i + 4] for i in range(0, 16, 4))
+
+
+def normalize_recovery_key(value):
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r"[\s-]+", "", value).upper()

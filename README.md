@@ -178,10 +178,11 @@ HTTPS is recommended on untrusted networks and is required for camera barcode sc
 2. Open `http://localhost:8000`.
 3. Enter an email and a password of at least 8 characters.
 4. Confirm the password to create the first account.
-5. Open **Settings > Shop details** and enter the shop name, address, phone, GSTIN, currency, invoice prefix, and footer.
-6. Open **Settings > Billing & tax** to configure UPI ID, monthly credit interest, round-off, and negative-stock behavior.
-7. Add items and customers.
-8. Create a bill from the billing screen.
+5. Save or print the one-time recovery key shown after account creation (you can also generate a new one later under **Settings > Account & security**).
+6. Open **Settings > Shop details** and enter the shop name, address, phone, GSTIN, currency, invoice prefix, and footer.
+7. Open **Settings > Billing & tax** to configure UPI ID, monthly credit interest, round-off, and negative-stock behavior.
+8. Add items and customers.
+9. Create a bill from the billing screen.
 
 The first account can only be created from the computer running StockBill. Later sign-ins are available to other browsers only after supplying the account credentials.
 
@@ -331,14 +332,16 @@ Stop StockBill and restore a working copy of `stockbill_data.json`. The applicat
 
 ### Account password forgotten
 
-Stop the server and make a data backup before changing account information. Recovering a password requires restoring or editing the local account security fields in the JSON data, which should be handled carefully because password hashes are not reversible.
+Click **Forgot password?** on the sign-in screen from the computer running StockBill, then enter your account email, your one-time recovery key, and a new password. Each recovery key works once and is replaced with a new key after use.
+
+If you did not save a recovery key, stop the server, make a data backup, and reset or clear the account security fields in `stockbill_data.json` carefully (password and recovery-key hashes are not reversible).
 
 ## Security notes
 
 - Desktop pages require an account session token (12-hour idle expiration)
 - Mobile billing requires a separate PIN and issues a mobile session token
 - Failed desktop and mobile sign-in attempts are rate-limited per client IP
-- Passwords and PINs are stored as salted PBKDF2 hashes
+- Passwords, mobile PINs, and recovery keys are stored as salted PBKDF2 hashes
 - Browser sessions are in memory and are lost when the server process restarts
 - Plain HTTP sends business data and authentication data without encryption
 - Use a private network, bind to `127.0.0.1` when LAN access is unnecessary, and configure HTTPS for remote or untrusted connections

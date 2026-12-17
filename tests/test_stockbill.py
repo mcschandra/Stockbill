@@ -221,6 +221,19 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(len(sec_rows), 1)
         self.assertEqual(sec_rows[0]["category"], "security")
 
+    def test_recovery_key_rotation_and_verification(self):
+        self.assertFalse(self.store.has_recovery_key())
+        k1 = self.store.rotate_recovery_key()
+        self.assertTrue(self.store.has_recovery_key())
+        self.assertRegex(k1, r"^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$")
+        self.assertTrue(self.store.verify_recovery_key(k1))
+        self.assertTrue(self.store.verify_recovery_key(k1.replace("-", "").lower()))
+        self.assertFalse(self.store.verify_recovery_key("WRONG-KEY-1234-5678"))
+        k2 = self.store.rotate_recovery_key()
+        self.assertNotEqual(k1, k2)
+        self.assertFalse(self.store.verify_recovery_key(k1))
+        self.assertTrue(self.store.verify_recovery_key(k2))
+
     def test_csv_safe_and_fy_bounds(self):
         self.assertEqual(csv_safe("=SUM(A1)"), "'=SUM(A1)")
         self.assertEqual(csv_safe("+123"), "'+123")
@@ -375,6 +388,83 @@ class HttpApiTests(unittest.TestCase):
         })
         self.assertEqual(st, 429)
         self.assertIn("Too many failed attempts", err["error"])
+
+        # 9) Sign-in HTML hides confirm-password field via CSS [hidden] rule
+        st, _, html_bytes = self.request("GET", "/")
+        self.assertEqual(st, 200)
+        self.assertIn(b"[hidden]{display:none!important}", html_bytes)
+
+    def test_recovery_key_and_password_reset_flow(self):
+        # First-time account setup returns initial one-time recovery key
+        st, _, created = self.request("POST", "/api/login", {
+            "email": "admin@shop.test",
+            "password": "oldpassword1",
+            "confirm_password": "oldpassword1",
+        })
+        self.assertEqual(st, 200)
+        key1 = created.get("recovery_key", "")
+        self.assertRegex(key1, r"^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$")
+        old_token = created["session_token"]
+
+        st, _, login_info = self.request("GET", "/api/login")
+        self.assertEqual(st, 200)
+        self.assertTrue(login_info["recovery_key_configured"])
+
+        # Rotating recovery key requires current password
+        st, _, _ = self.request("POST", "/api/recovery-key", {
+            "current_password": "wrongpassword",
+        }, headers={"X-Session-Token": old_token})
+        self.assertEqual(st, 401)
+
+        st, _, rotated = self.request("POST", "/api/recovery-key", {
+            "current_password": "oldpassword1",
+        }, headers={"X-Session-Token": old_token})
+        self.assertEqual(st, 200)
+        key2 = rotated["recovery_key"]
+        self.assertNotEqual(key1, key2)
+
+        # Previous key is rejected; valid normalized key resets password, clears old sessions, and rotates key
+        st, _, _ = self.request("POST", "/api/reset-password", {
+            "email": "admin@shop.test",
+            "recovery_key": key1,
+            "new_password": "newpassword2",
+            "confirm_password": "newpassword2",
+        })
+        self.assertEqual(st, 401)
+
+        st, _, reset_res = self.request("POST", "/api/reset-password", {
+            "email": "admin@shop.test",
+            "recovery_key": key2.replace("-", "").lower(),
+            "new_password": "newpassword2",
+            "confirm_password": "newpassword2",
+        })
+        self.assertEqual(st, 200)
+        new_token = reset_res["session_token"]
+        key3 = reset_res["recovery_key"]
+        self.assertNotEqual(key2, key3)
+
+        # Old session token is invalidated; new token works
+        st, _, _ = self.request("GET", "/api/settings", headers={"X-Session-Token": old_token})
+        self.assertEqual(st, 401)
+        st, _, _ = self.request("GET", "/api/settings", headers={"X-Session-Token": new_token})
+        self.assertEqual(st, 200)
+
+        # Old password fails, new password succeeds, and key2 cannot be reused
+        st, _, _ = self.request("POST", "/api/login", {
+            "email": "admin@shop.test", "password": "oldpassword1",
+        })
+        self.assertEqual(st, 401)
+        st, _, _ = self.request("POST", "/api/login", {
+            "email": "admin@shop.test", "password": "newpassword2",
+        })
+        self.assertEqual(st, 200)
+        st, _, _ = self.request("POST", "/api/reset-password", {
+            "email": "admin@shop.test",
+            "recovery_key": key2,
+            "new_password": "anotherpassword3",
+            "confirm_password": "anotherpassword3",
+        })
+        self.assertEqual(st, 401)
 
 
 if __name__ == "__main__":

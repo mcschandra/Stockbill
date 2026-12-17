@@ -26,6 +26,7 @@ button,input,select,textarea{font:inherit;color:inherit}
 .num,.num *{font-variant-numeric:tabular-nums}
 .muted{color:var(--muted)}
 .ic{width:20px;height:20px;flex:none}
+[hidden]{display:none!important}
 :focus-visible{outline:3px solid #7CC4BB;outline-offset:2px}
 
 /* layout */
@@ -273,10 +274,15 @@ dialog::backdrop{background:rgba(10,30,36,.55)}
     <div class="brand" style="color:var(--ink);padding:0">StockBill<small style="color:var(--muted)">Secure shop access</small></div>
     <div><h1 id="login-title">Sign in</h1><p id="login-message" class="muted">Sign in with your account email and password.</p></div>
     <label class="f"><span>Email</span><input id="login-email" type="email" name="email" autocomplete="username" maxlength="254" required></label>
-    <label class="f"><span>Password</span><input id="login-password" type="password" name="password" autocomplete="current-password" minlength="8" maxlength="256" required></label>
-    <label id="login-confirm-wrap" class="f" hidden><span>Confirm password</span><input id="login-confirm-password" type="password" name="confirm_password" autocomplete="new-password" minlength="8" maxlength="256"></label>
+    <label id="login-recovery-wrap" class="f" hidden><span>Recovery key</span><input id="login-recovery-key" name="recovery_key" autocomplete="off" maxlength="32" placeholder="XXXX-XXXX-XXXX-XXXX" disabled></label>
+    <label id="login-password-wrap" class="f"><span id="login-password-label">Password</span><input id="login-password" type="password" name="password" autocomplete="current-password" minlength="8" maxlength="256" required></label>
+    <label id="login-confirm-wrap" class="f" hidden><span id="login-confirm-label">Confirm password</span><input id="login-confirm-password" type="password" name="confirm_password" autocomplete="new-password" minlength="8" maxlength="256" disabled></label>
     <p id="login-error" class="login-error" role="alert"></p>
     <button id="login-submit" class="btn">Sign in</button>
+    <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+      <button type="button" id="forgot-toggle" class="link" hidden>Forgot password?</button>
+      <button type="button" id="reset-back" class="link" hidden>Back to sign in</button>
+    </div>
   </form>
 </section>
 <div id="app" hidden>
@@ -344,30 +350,63 @@ const stockBadge = p => {
 const matches = (p, q) => !q || `${p.name} ${p.sku} ${p.category}`.toLowerCase().includes(q.toLowerCase());
 
 /* ---------- api ---------- */
-let sessionToken = '', accountConfigured = false, sessionActive = false;
+let sessionToken = '', accountConfigured = false, recoveryKeyConfigured = false, resetMode = false, sessionActive = false;
 let upiQrUrl = '', upiQrRequest = 0;
 let mobileAccessQrUrl = '';
 try { localStorage.removeItem('sb_pin'); } catch (_) {}
-function showLogin(hasAccount, message = '') {
+function setLoginMode(mode, message = '') {
+  resetMode = mode === 'reset';
+  $('#login-password').value = '';
+  $('#login-confirm-password').value = '';
+  $('#login-recovery-key').value = '';
+  $('#login-error').textContent = message;
+  const isCreate = mode === 'create';
+  const isReset = mode === 'reset';
+  const needsConfirm = isCreate || isReset;
+  const canReset = !isReset || recoveryKeyConfigured;
+  $('#login-recovery-wrap').hidden = !isReset;
+  $('#login-recovery-key').disabled = !isReset || !canReset;
+  $('#login-recovery-key').required = isReset && canReset;
+  $('#login-password-wrap').hidden = isReset && !canReset;
+  $('#login-password').disabled = isReset && !canReset;
+  $('#login-password').required = !(isReset && !canReset);
+  $('#login-password-label').textContent = isReset ? 'New password' : 'Password';
+  $('#login-password').autocomplete = (isCreate || isReset) ? 'new-password' : 'current-password';
+  $('#login-confirm-wrap').hidden = !needsConfirm || (isReset && !canReset);
+  $('#login-confirm-password').disabled = !needsConfirm || (isReset && !canReset);
+  $('#login-confirm-password').required = needsConfirm && canReset;
+  $('#login-confirm-label').textContent = isReset ? 'Confirm new password' : 'Confirm password';
+  $('#login-submit').hidden = isReset && !canReset;
+  $('#login-submit').disabled = isReset && !canReset;
+  $('#forgot-toggle').hidden = !accountConfigured || isReset;
+  $('#reset-back').hidden = !isReset;
+  if (isCreate) {
+    $('#login-title').textContent = 'Create your account';
+    $('#login-message').textContent = 'Create the email and password you will use to sign in. Passwords need at least 8 characters.';
+    $('#login-submit').textContent = 'Create account';
+  } else if (isReset) {
+    $('#login-title').textContent = 'Reset password';
+    $('#login-message').textContent = canReset
+      ? 'Enter your account email and one-time recovery key from the computer running StockBill.'
+      : 'No recovery key has been generated for this account yet. Sign in with your current password and generate one in Settings > Account & security, or update the local JSON backup while the server is stopped.';
+    $('#login-submit').textContent = 'Reset password';
+  } else {
+    $('#login-title').textContent = 'Sign in';
+    $('#login-message').textContent = 'Sign in with your account email and password.';
+    $('#login-submit').textContent = 'Sign in';
+  }
+  (isReset && canReset ? $('#login-recovery-key') : $('#login-email')).focus();
+}
+function showLogin(hasAccount, message = '', hasRecovery = recoveryKeyConfigured) {
   sessionToken = '';
   sessionActive = false;
   clearUpiQr();
   clearMobileAccessQr();
   accountConfigured = hasAccount;
-  $('#login-password').value = '';
-  $('#login-confirm-password').value = '';
+  recoveryKeyConfigured = !!hasRecovery;
   $('#app').hidden = true;
   $('#login-screen').hidden = false;
-  $('#login-confirm-wrap').hidden = hasAccount;
-  $('#login-confirm-password').required = !hasAccount;
-  $('#login-password').autocomplete = hasAccount ? 'current-password' : 'new-password';
-  $('#login-title').textContent = hasAccount ? 'Sign in' : 'Create your account';
-  $('#login-message').textContent = hasAccount
-    ? 'Sign in with your account email and password.'
-    : 'Create the email and password you will use to sign in. Passwords need at least 8 characters.';
-  $('#login-submit').textContent = hasAccount ? 'Sign in' : 'Create account';
-  $('#login-error').textContent = message;
-  $('#login-email').focus();
+  setLoginMode(hasAccount ? 'login' : 'create', message);
 }
 async function api(path, opts = {}) {
   const headers = {};
@@ -525,6 +564,8 @@ const field = (label, name, val = '', attrs = '') => `<label class="f"><span>${l
 /* ---------- event wiring ---------- */
 const actions = {}, forms = {}, inputs = {}, changes = {};
 const guard = p => Promise.resolve(p).catch(err => toast(err.message || String(err), 'err'));
+$('#forgot-toggle').addEventListener('click', () => setLoginMode('reset'));
+$('#reset-back').addEventListener('click', () => setLoginMode('login'));
 $('#login-form').addEventListener('submit', async e => {
   e.preventDefault();
   const button = $('#login-submit');
@@ -533,26 +574,35 @@ $('#login-form').addEventListener('submit', async e => {
   const email = $('#login-email').value.trim();
   const password = $('#login-password').value;
   const confirmPassword = $('#login-confirm-password').value;
+  const recoveryKey = $('#login-recovery-key').value.trim();
   try {
-    const response = await fetch('/api/login', {
+    const endpoint = resetMode ? '/api/reset-password' : '/api/login';
+    const payload = resetMode
+      ? {email, recovery_key: recoveryKey, new_password: password, confirm_password: confirmPassword}
+      : {email, password, ...(accountConfigured ? {} : {confirm_password: confirmPassword})};
+    const response = await fetch(endpoint, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        email, password,
-        ...(accountConfigured ? {} : {confirm_password: confirmPassword})
-      })
+      body: JSON.stringify(payload)
     });
     const result = await response.json().catch(() => ({}));
     if (!response.ok) {
-      $('#login-error').textContent = result.error || 'Sign in failed.';
+      $('#login-error').textContent = result.error || (resetMode ? 'Could not reset password.' : 'Sign in failed.');
       return;
     }
+    const wasReset = resetMode;
+    const wasCreate = !accountConfigured;
     sessionToken = result.session_token;
     accountConfigured = true;
+    if (result.recovery_key) recoveryKeyConfigured = true;
+    resetMode = false;
     sessionActive = true;
     $('#login-screen').hidden = true;
     $('#app').hidden = false;
     await startApp();
+    if (result.recovery_key) {
+      showRecoveryKeyModal(result.recovery_key, wasReset ? 'reset' : (wasCreate ? 'created' : 'rotated'));
+    }
   } catch (err) {
     $('#login-error').textContent = err.message || 'Could not sign in.';
   } finally {
@@ -1258,6 +1308,14 @@ async function vSettings() {
         ${field('Confirm new password', 'confirm_password', '', 'type="password" minlength="8" maxlength="256" autocomplete="new-password"')}
         <button class="btn">Save account</button>
       </form></div>
+    <div class="card stack">
+      <div class="rc-head" style="margin-bottom:0"><h2>Password recovery key</h2>
+        <span class="badge ${i.recovery_key_configured ? 'ok' : 'warn'}">${i.recovery_key_configured ? 'Configured' : 'Not generated'}</span></div>
+      <p class="muted">Keep a printed or saved one-time recovery key to reset your password if you forget it. Generating a new key replaces any previous key.</p>
+      <form class="stack" data-form="recovery-key">
+        ${field('Current password', 'current_password', '', 'type="password" autocomplete="current-password" required')}
+        <button class="btn ghost">${i.recovery_key_configured ? 'Generate new recovery key' : 'Generate recovery key'}</button>
+      </form></div>
     </section>
     <section class="settings-pane stack" data-settings-pane="mobile" ${S.settingsSection !== 'mobile' ? 'hidden' : ''}>
     <div class="card stack"><h2>Mobile billing access</h2>
@@ -1290,7 +1348,7 @@ async function vSettings() {
     </section>
     <section class="settings-pane stack" data-settings-pane="help" ${S.settingsSection !== 'help' ? 'hidden' : ''}>
     <div class="card stack"><h2>Help</h2>
-      <h3>Desktop sign-in</h3><p class="muted">Use the email and password created the first time StockBill was opened. Update them in Account &amp; security. There is no in-app password reset, so keep your credentials safe and make regular data backups.</p>
+      <h3>Desktop sign-in</h3><p class="muted">Use the email and password created the first time StockBill was opened. Update them in Account &amp; security. Save your one-time recovery key from Account &amp; security so you can use Forgot password on the sign-in screen from this computer.</p>
       <h3>Mobile billing</h3><p class="muted">Connect the phone to the same Wi-Fi as this computer, scan the QR code in Mobile access, then sign in with the mobile PIN. The phone page is limited to creating bills and cannot open shop settings or reports.</p>
       <h3>Connection and scanning</h3><p class="muted">Keep StockBill running while using another device. If the QR link does not connect, confirm both devices are on the same trusted Wi-Fi and that the computer firewall allows StockBill's port. HTTP does not encrypt passwords, PINs, or business data; use HTTPS on networks you do not trust. Camera scanning requires HTTPS and a supported browser; SKU search and keyboard-style scanners also work without camera access.</p></div>
     <div class="card stack"><h2>Support</h2>
@@ -1363,6 +1421,62 @@ forms.account = async f => {
   sessionToken = result.session_token;
   toast('Account updated', 'ok');
   render();
+};
+let pendingRecoveryKey = '';
+function showRecoveryKeyModal(key, reason = 'created') {
+  pendingRecoveryKey = key;
+  const heading = reason === 'reset'
+    ? 'Password reset — save your new recovery key'
+    : reason === 'rotated'
+      ? 'New recovery key'
+      : 'Account created — save your recovery key';
+  openModal(heading, `<div class="stack">
+    <p class="muted">This one-time key can reset your account password from this computer if you forget it. It is shown only once and replaced each time it is used.</p>
+    <div style="padding:14px;border:2px dashed var(--ink);border-radius:10px;background:var(--paper);text-align:center;font:800 20px/1.4 ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:.08em;user-select:all">${esc(key)}</div>
+    <div class="chips">
+      <button type="button" class="btn ghost" data-act="copy-recovery-key">Copy key</button>
+      <button type="button" class="btn ghost" data-act="print-recovery-key">${ic('print')} Print recovery card</button>
+    </div>
+    <label class="check"><input type="checkbox" id="recovery-saved-check" data-ch="recovery-saved"> I have saved or printed this recovery key in a safe place</label>
+    <div class="dlg-actions"><button type="button" class="btn" id="recovery-done-btn" data-act="ack-recovery-key" disabled>Done</button></div>
+  </div>`, {locked: true});
+}
+changes['recovery-saved'] = el => {
+  const btn = $('#recovery-done-btn');
+  if (btn) btn.disabled = !el.checked;
+};
+actions['copy-recovery-key'] = async () => {
+  if (!pendingRecoveryKey) return;
+  try {
+    await navigator.clipboard.writeText(pendingRecoveryKey);
+    toast('Recovery key copied', 'ok');
+  } catch (_) {
+    toast('Select and copy the key manually', 'err');
+  }
+};
+actions['print-recovery-key'] = () => {
+  if (!pendingRecoveryKey) return;
+  $('#print-area').innerHTML = `<article class="inv" style="max-width:520px;margin:20px auto;padding:20px;border:1px solid #999;border-radius:10px">
+    <h2>${esc(S.settings.business_name || 'StockBill')} — Account Recovery Key</h2>
+    <p class="muted" style="margin:8px 0">Account: <b>${esc(S.info.account_email || '')}</b></p>
+    <p class="muted" style="margin:8px 0">Generated: ${esc(fmtDate(new Date().toISOString().slice(0, 19).replace('T', ' ')))}</p>
+    <div style="margin:16px 0;padding:14px;border:2px dashed #14303A;text-align:center;font:800 22px/1.4 ui-monospace,monospace;letter-spacing:.08em">${esc(pendingRecoveryKey)}</div>
+    <p class="muted">Keep this paper in a safe place. Anyone with this key on the StockBill computer can reset the account password. It works once and is replaced after use.</p>
+  </article>`;
+  window.print();
+};
+actions['ack-recovery-key'] = () => {
+  pendingRecoveryKey = '';
+  $('#dlg').dataset.locked = '';
+  closeModal();
+};
+forms['recovery-key'] = async f => {
+  const data = Object.fromEntries(new FormData(f));
+  const result = await api('/recovery-key', {method: 'POST', body: data});
+  S.info.recovery_key_configured = true;
+  recoveryKeyConfigured = true;
+  await render();
+  showRecoveryKeyModal(result.recovery_key, 'rotated');
 };
 forms['mobile-pin'] = async f => {
   const data = Object.fromEntries(new FormData(f));
@@ -1533,9 +1647,10 @@ async function startApp() {
     if (!response.ok) throw new Error('Could not check login settings.');
     const info = await response.json();
     accountConfigured = !!info.account_configured;
-    showLogin(accountConfigured);
+    recoveryKeyConfigured = !!info.recovery_key_configured;
+    showLogin(accountConfigured, '', recoveryKeyConfigured);
   } catch (err) {
-    showLogin(false, err.message || "Can't reach the server.");
+    showLogin(false, err.message || "Can't reach the server.", false);
   }
 })();
 })();

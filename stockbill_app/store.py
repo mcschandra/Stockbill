@@ -15,8 +15,9 @@ from urllib.parse import urlencode
 from .common import (
     APP_NAME, ACTIVITY_LOG_BACKUPS, ACTIVITY_LOG_MAX_BYTES, CENT, DEFAULT_SETTINGS,
     MILLI, PAY_METHODS, ApiError, apply_private_permissions, date_in_financial_year, dec,
-    financial_year_bounds, make_qr_svg, money, month_anniversary, normalize_email, now,
-    password_digest, pin_digest, qs, qty_round, status_for, text, to_int, valid_email,
+    financial_year_bounds, generate_recovery_key, make_qr_svg, money, month_anniversary,
+    normalize_email, normalize_recovery_key, now, password_digest, pin_digest, qs,
+    qty_round, status_for, stored_password_matches, text, to_int, valid_email,
     valid_password, valid_pin, valid_upi_id,
 )
 
@@ -40,6 +41,7 @@ class Store:
             "security": {
                 "account_email": "", "account_password_salt": "", "account_password_hash": "",
                 "mobile_pin_salt": "", "mobile_pin_hash": "",
+                "recovery_key_salt": "", "recovery_key_hash": "",
             },
             "products": [],
             "customers": [],
@@ -274,6 +276,34 @@ class Store:
             self.data["security"]["mobile_pin_salt"] = ""
             self.data["security"]["mobile_pin_hash"] = ""
             self._commit()
+
+    def has_recovery_key(self):
+        with self.lock:
+            security = self.data["security"]
+            return bool(security.get("recovery_key_salt") and security.get("recovery_key_hash"))
+
+    def rotate_recovery_key(self):
+        key = generate_recovery_key()
+        normalized = normalize_recovery_key(key)
+        salt = secrets.token_bytes(16)
+        with self.lock:
+            security = self.data["security"]
+            security["recovery_key_salt"] = salt.hex()
+            security["recovery_key_hash"] = password_digest(normalized, salt).hex()
+            self._commit()
+        return key
+
+    def verify_recovery_key(self, candidate):
+        normalized = normalize_recovery_key(candidate)
+        if not normalized:
+            return False
+        with self.lock:
+            security = self.data["security"]
+            return stored_password_matches(
+                normalized,
+                security.get("recovery_key_salt", ""),
+                security.get("recovery_key_hash", ""),
+            )
 
     # -- products ---------------------------------------------------------- #
     def list_products(self):
