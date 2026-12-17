@@ -154,6 +154,73 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(ApiError):
             self.store.restore_backup({"bad": True})
 
+        # Malformed invoice inside backup should raise ApiError(400), not KeyError/500
+        bad_inv_backup = json.loads(json.dumps(backup))
+        bad_inv_backup["invoices"] = [{"id": 1, "number": "INV-00001", "date": "bad-date"}]
+        with self.assertRaises(ApiError) as ctx:
+            self.store.restore_backup(bad_inv_backup)
+        self.assertEqual(ctx.exception.status, 400)
+
+        # Counters below existing max IDs are raised automatically
+        low_ctr_backup = json.loads(json.dumps(backup))
+        low_ctr_backup["expenses"] = [{"id": 12, "date": "2026-01-10 10:00:00", "amount": 50.0, "method": "Cash", "category": "Other"}]
+        low_ctr_backup["counters"]["expense"] = 1
+        self.store.restore_backup(low_ctr_backup)
+        self.assertGreaterEqual(self.store.data["counters"]["expense"], 12)
+
+    def test_payment_methods_and_principal_first_interest_split(self):
+        self.store.update_settings({"credit_interest_monthly": "2"})
+        c = self.store.save_customer({"name": "Farmer A", "phone": "9000000001"})
+        p = self.store.save_product({"name": "Seed", "price": "1000", "cost": "800", "stock": "10"})
+
+        # Card, Bank, Other payment methods are recorded and aggregated
+        for method in ("Card", "Bank", "Other"):
+            self.store.create_invoice({
+                "customer_id": c["id"],
+                "payment_method": method,
+                "paid": "1000",
+                "items": [{"product_id": p["id"], "qty": "1"}],
+            })
+        summary = self.store.accounts_summary()
+        self.assertEqual(summary["cash_in_by_method"]["Card"], 1000.0)
+        self.assertEqual(summary["cash_in_by_method"]["Bank"], 1000.0)
+        self.assertEqual(summary["cash_in_by_method"]["Other"], 1000.0)
+
+        # Credit bill aged 2 full months -> 40.00 interest; payment reduces principal first
+        credit_inv = self.store.create_invoice({
+            "customer_id": c["id"],
+            "payment_method": "Credit",
+            "paid": "0",
+            "items": [{"product_id": p["id"], "qty": "1"}],
+        })
+        credit_inv["date"] = (datetime.now() - timedelta(days=65)).strftime("%Y-%m-%d 09:00:00")
+        self.store._commit()
+        fetched = self.store.get_invoice(credit_inv["id"])
+        self.assertEqual(fetched["interest_accrued"], 40.0)
+        self.assertEqual(fetched["total_due"], 1040.0)
+
+        paid_partial = self.store.add_payment(credit_inv["id"], {"amount": "600", "method": "Bank"})
+        self.assertEqual(paid_partial["payments"][-1]["principal_amount"], 600.0)
+        self.assertEqual(paid_partial["payments"][-1]["interest_amount"], 0.0)
+        self.assertEqual(paid_partial["principal_balance"], 400.0)
+        self.assertEqual(paid_partial["interest_balance"], 40.0)
+
+        paid_rest = self.store.add_payment(credit_inv["id"], {"amount": "440", "method": "Other"})
+        self.assertEqual(paid_rest["payments"][-1]["principal_amount"], 400.0)
+        self.assertEqual(paid_rest["payments"][-1]["interest_amount"], 40.0)
+        self.assertEqual(paid_rest["status"], "paid")
+        self.assertEqual(paid_rest["total_due"], 0.0)
+
+    def test_activity_log_reader(self):
+        self.store.log_activity("business", "Invoice created", "INV-00001", 200)
+        self.store.log_activity("security", "Sign-in succeeded", "127.0.0.1", 200)
+        all_rows = self.store.read_activity_log({"limit": ["10"]})
+        self.assertEqual(len(all_rows), 2)
+        self.assertEqual(all_rows[0]["event"], "Sign-in succeeded")
+        sec_rows = self.store.read_activity_log({"category": ["security"]})
+        self.assertEqual(len(sec_rows), 1)
+        self.assertEqual(sec_rows[0]["category"], "security")
+
     def test_csv_safe_and_fy_bounds(self):
         self.assertEqual(csv_safe("=SUM(A1)"), "'=SUM(A1)")
         self.assertEqual(csv_safe("+123"), "'+123")
@@ -286,6 +353,28 @@ class HttpApiTests(unittest.TestCase):
         # 6) Negative Content-Length returns 400 (not 500)
         st, _, _ = self.request("POST", "/api/expenses", raw_headers={"Content-Length": "-5", **auth})
         self.assertEqual(st, 400)
+
+        # 7) Activity log API requires auth and returns logged entries
+        st, _, _ = self.request("GET", "/api/activity-log")
+        self.assertEqual(st, 401)
+        st, _, logs = self.request("GET", "/api/activity-log?category=security&limit=25", headers=auth)
+        self.assertEqual(st, 200)
+        self.assertTrue(any(row.get("event") == "Sign-in succeeded" for row in logs))
+        st, _, limited = self.request("GET", "/api/activity-log?limit=3", headers=auth)
+        self.assertEqual(st, 200)
+        self.assertLessEqual(len(limited), 3)
+
+        # 8) Desktop login rate limiting
+        for _ in range(5):
+            st, _, _ = self.request("POST", "/api/login", {
+                "email": "owner@shop.test", "password": "wrongpassword",
+            })
+            self.assertEqual(st, 401)
+        st, _, err = self.request("POST", "/api/login", {
+            "email": "owner@shop.test", "password": "password123",
+        })
+        self.assertEqual(st, 429)
+        self.assertIn("Too many failed attempts", err["error"])
 
 
 if __name__ == "__main__":

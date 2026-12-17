@@ -114,6 +114,7 @@ def build_routes(store):
         ("PUT", r"/api/expenses/(\d+)", lambda m, q, b: store.save_expense(b, g(m))),
         ("DELETE", r"/api/expenses/(\d+)", lambda m, q, b: store.delete_expense(g(m))),
         ("POST", r"/api/backup/restore", lambda m, q, b: store.restore_backup(b)),
+        ("GET", r"/api/activity-log", lambda m, q, b: store.read_activity_log(q)),
         ("GET", r"/api/products", lambda m, q, b: store.list_products()),
         ("POST", r"/api/products", lambda m, q, b: store.save_product(b)),
         ("PUT", r"/api/products/(\d+)", lambda m, q, b: store.save_product(b, g(m))),

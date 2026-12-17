@@ -9,7 +9,7 @@ import shutil
 import sys
 import threading
 from datetime import datetime, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from urllib.parse import urlencode
 
 from .common import (
@@ -149,6 +149,37 @@ class Store:
                 apply_private_permissions(self.log_path)
         except OSError as e:
             print(f"Warning: could not write developer log {self.log_path}: {e}", file=sys.stderr)
+
+    def read_activity_log(self, q=None):
+        """Return newest activity log entries, optionally filtered by category."""
+        q = q or {}
+        raw_limit = qs(q, "limit", "100")
+        limit = max(1, min(to_int(raw_limit, "Limit"), 200))
+        category = qs(q, "category", "all").strip().lower()
+        with self.lock:
+            if not os.path.exists(self.log_path):
+                return []
+            try:
+                with open(self.log_path, encoding="utf-8", errors="replace") as f:
+                    lines = f.read().splitlines()
+            except OSError as e:
+                raise ApiError(500, f"Could not read activity log: {e}")
+        rows = []
+        for line in reversed(lines):
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            if category != "all" and str(entry.get("category", "")).lower() != category:
+                continue
+            rows.append(entry)
+            if len(rows) >= limit:
+                break
+        return rows
 
     def _next(self, kind):
         self.data["counters"][kind] += 1
@@ -905,12 +936,84 @@ class Store:
                 raise ApiError(400, f"Backup is missing a valid '{key}' list")
         if not isinstance(payload.get("settings"), dict) or not isinstance(payload.get("counters"), dict):
             raise ApiError(400, "Backup is missing valid 'settings' or 'counters'")
+
+        def parse_day(stamp, label):
+            if not isinstance(stamp, str) or len(stamp) < 10:
+                raise ApiError(400, f"{label} has a missing or invalid date")
+            try:
+                datetime.strptime(stamp[:10], "%Y-%m-%d")
+            except ValueError:
+                raise ApiError(400, f"{label} has an invalid date")
+
+        for prod in payload["products"]:
+            to_int(prod.get("id"), "Product ID")
+            if not text(prod.get("name"), 120):
+                raise ApiError(400, "Backup contains a product without a name")
+            dec(prod.get("price"), "Product price")
+            dec(prod.get("stock"), "Product stock")
+            dec(prod.get("cost"), "Product cost", Decimal(0))
+            dec(prod.get("tax_rate"), "Product tax rate", Decimal(0))
+            dec(prod.get("low_stock"), "Product low-stock alert", Decimal(0))
+
+        for cust in payload["customers"]:
+            to_int(cust.get("id"), "Customer ID")
+            if not text(cust.get("name"), 120):
+                raise ApiError(400, "Backup contains a customer without a name")
+
+        for inv in payload["invoices"]:
+            to_int(inv.get("id"), "Invoice ID")
+            if not text(inv.get("number"), 60):
+                raise ApiError(400, "Backup contains an invoice without a number")
+            parse_day(inv.get("date"), f"Invoice {inv.get('number')}")
+            if not isinstance(inv.get("customer"), dict):
+                raise ApiError(400, f"Invoice {inv.get('number')} is missing customer details")
+            if not isinstance(inv.get("items"), list) or not all(isinstance(li, dict) for li in inv["items"]):
+                raise ApiError(400, f"Invoice {inv.get('number')} has invalid line items")
+            payments = inv.get("payments", [])
+            if not isinstance(payments, list) or not all(isinstance(pay, dict) for pay in payments):
+                raise ApiError(400, f"Invoice {inv.get('number')} has invalid payments")
+            for pay in payments:
+                parse_day(pay.get("date"), f"Payment on invoice {inv.get('number')}")
+                dec(pay.get("amount"), f"Payment amount on invoice {inv.get('number')}")
+            for num_field in ("subtotal", "discount_total", "tax_total", "round_off", "grand_total"):
+                dec(inv.get(num_field), f"Invoice {num_field}")
+
+        for entry in payload["stock_log"]:
+            to_int(entry.get("id"), "Stock log ID")
+            to_int(entry.get("product_id"), "Stock log product ID")
+            parse_day(entry.get("date"), "Stock log entry")
+            dec(entry.get("change"), "Stock log quantity")
+
+        for exp in payload["expenses"]:
+            to_int(exp.get("id"), "Expense ID")
+            parse_day(exp.get("date"), "Expense")
+            dec(exp.get("amount"), "Expense amount")
+
+        settings_in = payload["settings"]
+        interest_rate = dec(settings_in.get("credit_interest_monthly", 0), "Monthly credit interest rate")
+        if not 0 <= interest_rate <= 100:
+            raise ApiError(400, "Monthly credit interest rate in backup must be between 0 and 100")
+
+        counter_collections = {
+            "product": payload["products"],
+            "customer": payload["customers"],
+            "invoice": payload["invoices"],
+            "stock": payload["stock_log"],
+            "expense": payload["expenses"],
+        }
         with self.lock:
             fresh = self._fresh()
+            counters = {}
+            for kind, default_val in fresh["counters"].items():
+                val = to_int(payload["counters"].get(kind, default_val), f"Counter '{kind}'")
+                if val < 0:
+                    raise ApiError(400, f"Counter '{kind}' cannot be negative")
+                max_id = max((to_int(row.get("id"), kind) for row in counter_collections[kind]), default=0)
+                counters[kind] = max(val, max_id)
             restored = {
                 "version": payload.get("version", 1),
-                "counters": {k: to_int(payload["counters"].get(k, v), f"Counter '{k}'") for k, v in fresh["counters"].items()},
-                "settings": {**fresh["settings"], **payload["settings"]},
+                "counters": counters,
+                "settings": {**fresh["settings"], **settings_in},
                 # Keep current login credentials and mobile PIN so active access isn't unexpectedly locked out.
                 "security": dict(self.data["security"]),
                 "products": payload["products"],
@@ -919,10 +1022,13 @@ class Store:
                 "stock_log": payload["stock_log"],
                 "expenses": payload["expenses"],
             }
-            for inv in restored["invoices"]:
-                if "interest_rate" not in inv and inv.get("status") == "paid" and not inv.get("interest_accrued"):
-                    inv["interest_rate"] = 0.0
-                self._recalc(inv)
+            try:
+                for inv in restored["invoices"]:
+                    if "interest_rate" not in inv and inv.get("status") == "paid" and not inv.get("interest_accrued"):
+                        inv["interest_rate"] = 0.0
+                    self._recalc(inv)
+            except (KeyError, TypeError, ValueError, InvalidOperation) as e:
+                raise ApiError(400, f"Backup contains an invalid invoice record: {e}")
             self.data = restored
             self._commit()
             return {

@@ -255,7 +255,7 @@ StockBill.exe --data "D:\Business\StockBill\data.json"
 
 In the application:
 
-- **Settings > Data & integrations** provides a full JSON backup download and backup restore
+- **Settings > Data & integrations** provides a full JSON backup download, backup restore, and an in-app activity log viewer
 - Invoice exports are available as UTF-8 CSV with a BOM for Excel compatibility
 - Expense exports are available as CSV
 - Daily JSON snapshots are maintained in the `backups` folder
@@ -284,6 +284,8 @@ The executable is a one-file build and includes the application dependencies. Se
 
 ```text
 Stockbill/
+├── .github/workflows/
+│   └── ci.yml                   # Automated compile and test workflow
 ├── stockbill.py                 # Command-line entry point
 ├── stockbill_app/
 │   ├── __init__.py

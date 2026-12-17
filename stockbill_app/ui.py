@@ -317,7 +317,7 @@ const S = {
   cart: [], cartCustomer: '', pay: {mode: 'full', amount: '', method: 'Cash', notes: ''},
   posQuery: '', q: {products: '', customers: '', invoices: '', expenses: ''}, lowOnly: false, archived: false,
   invStatus: 'all', invCustomer: '', current: null, focusPos: false,
-  financialYear: '', financialYears: [], settingsSection: 'shop'
+  financialYear: '', financialYears: [], settingsSection: 'shop', activityCategory: 'all'
 };
 try {
   S.cart = JSON.parse(localStorage.getItem('sb_cart') || '[]');
@@ -723,6 +723,7 @@ async function render() {
     const showFy = ['dashboard', 'invoices', 'accounts'].includes(S.view);
     $('#main').innerHTML = (showFy ? financialYearControl() : '') + html;
     if (S.view === 'settings' && S.settingsSection === 'mobile') loadMobileAccessQr();
+    if (S.view === 'settings' && S.settingsSection === 'data') loadActivityLog();
     if (S.view === 'billing') { renderPosList(); renderBill(); }
     if (S.view === 'invoices') refreshInvoiceList();
     if (S.focusPos && S.view === 'billing') { S.focusPos = false; $('#pos-q').focus(); }
@@ -1280,6 +1281,12 @@ async function vSettings() {
     <div class="card stack"><h2>WhatsApp Web</h2>
       <p class="muted">Link this browser using WhatsApp's official QR code. Open WhatsApp Web, scan the QR code with WhatsApp on your phone, then use the reminder links on customer and invoice bills. Messages open as drafts for you to review and send.</p>
       <p><a class="btn ghost" href="https://web.whatsapp.com/" target="_blank" rel="noopener noreferrer">Open WhatsApp Web to scan QR</a></p></div>
+    <div class="card stack">
+      <div class="rc-head" style="margin-bottom:0"><div><h2>Activity log</h2><p class="muted">Recent business, security, and technical events from stockbill.log.</p></div>
+        <button type="button" class="btn ghost sm" data-act="refresh-activity-log">Refresh</button></div>
+      <div class="chips" id="activity-log-cats">${[['all', 'All'], ['business', 'Business'], ['security', 'Security'], ['technical', 'Technical']].map(([k, t]) =>
+        `<button type="button" class="chip ${S.activityCategory === k ? 'on' : ''}" data-act="activity-cat" data-cat="${k}">${t}</button>`).join('')}</div>
+      <div class="list" id="activity-log-list"><div class="empty">Loading&hellip;</div></div></div>
     </section>
     <section class="settings-pane stack" data-settings-pane="help" ${S.settingsSection !== 'help' ? 'hidden' : ''}>
     <div class="card stack"><h2>Help</h2>
@@ -1305,6 +1312,32 @@ actions['settings-section'] = el => {
     pane.hidden = pane.dataset.settingsPane !== S.settingsSection;
   });
   if (S.settingsSection === 'mobile') loadMobileAccessQr();
+  if (S.settingsSection === 'data') loadActivityLog();
+};
+async function loadActivityLog() {
+  const list = $('#activity-log-list');
+  if (!list) return;
+  list.innerHTML = '<div class="empty">Loading&hellip;</div>';
+  try {
+    const rows = await api(`/activity-log?category=${encodeURIComponent(S.activityCategory || 'all')}&limit=80`);
+    if (!$('#activity-log-list')) return;
+    list.innerHTML = rows.length ? rows.map(entry => {
+      const cat = String(entry.category || 'technical');
+      const cls = cat === 'security' ? 'warn' : (entry.status >= 400 ? 'bad' : 'ok');
+      return `<div class="row" style="grid-template-columns:minmax(0,1fr) auto;align-items:start">
+        <div class="r-main"><b>${esc(entry.event || '')}</b>${entry.details ? `<span class="muted" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(entry.details)}</span>` : ''}</div>
+        <div class="r-right"><span class="badge ${cls}">${esc(cat)}${entry.status ? ' · ' + esc(entry.status) : ''}</span><br><span class="muted" style="font-size:12.5px">${fmtDate(entry.timestamp)}</span></div>
+      </div>`;
+    }).join('') : '<div class="empty">No activity log entries for this filter.</div>';
+  } catch (err) {
+    if ($('#activity-log-list')) list.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+  }
+}
+actions['refresh-activity-log'] = () => loadActivityLog();
+actions['activity-cat'] = el => {
+  S.activityCategory = el.dataset.cat || 'all';
+  $$('#activity-log-cats [data-cat]').forEach(b => b.classList.toggle('on', b === el));
+  loadActivityLog();
 };
 forms.settings = async f => {
   const fd = new FormData(f), d = Object.fromEntries(fd);
