@@ -1311,6 +1311,7 @@ async function vSettings() {
     <div class="card stack">
       <div class="rc-head" style="margin-bottom:0"><h2>Password recovery key</h2>
         <span class="badge ${i.recovery_key_configured ? 'ok' : 'warn'}">${i.recovery_key_configured ? 'Configured' : 'Not generated'}</span></div>
+      ${i.recovery_key_configured ? `<p class="muted">Last generated: <b>${i.recovery_key_generated_at ? esc(fmtDate(i.recovery_key_generated_at)) : 'Earlier (date not recorded)'}</b></p>` : ''}
       <p class="muted">Keep a printed or saved one-time recovery key to reset your password if you forget it. Generating a new key replaces any previous key.</p>
       <form class="stack" data-form="recovery-key">
         ${field('Current password', 'current_password', '', 'type="password" autocomplete="current-password" required')}
@@ -1459,7 +1460,7 @@ actions['print-recovery-key'] = () => {
   $('#print-area').innerHTML = `<article class="inv" style="max-width:520px;margin:20px auto;padding:20px;border:1px solid #999;border-radius:10px">
     <h2>${esc(S.settings.business_name || 'StockBill')} — Account Recovery Key</h2>
     <p class="muted" style="margin:8px 0">Account: <b>${esc(S.info.account_email || '')}</b></p>
-    <p class="muted" style="margin:8px 0">Generated: ${esc(fmtDate(new Date().toISOString().slice(0, 19).replace('T', ' ')))}</p>
+    <p class="muted" style="margin:8px 0">Generated: ${esc(fmtDate(S.info.recovery_key_generated_at || new Date().toISOString().slice(0, 19).replace('T', ' ')))}</p>
     <div style="margin:16px 0;padding:14px;border:2px dashed #14303A;text-align:center;font:800 22px/1.4 ui-monospace,monospace;letter-spacing:.08em">${esc(pendingRecoveryKey)}</div>
     <p class="muted">Keep this paper in a safe place. Anyone with this key on the StockBill computer can reset the account password. It works once and is replaced after use.</p>
   </article>`;
@@ -1474,6 +1475,7 @@ forms['recovery-key'] = async f => {
   const data = Object.fromEntries(new FormData(f));
   const result = await api('/recovery-key', {method: 'POST', body: data});
   S.info.recovery_key_configured = true;
+  S.info.recovery_key_generated_at = result.recovery_key_generated_at || '';
   recoveryKeyConfigured = true;
   await render();
   showRecoveryKeyModal(result.recovery_key, 'rotated');

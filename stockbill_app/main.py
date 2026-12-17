@@ -59,6 +59,7 @@ def main():
         "account_email": store.data["security"].get("account_email", ""),
         "mobile_pin_enabled": bool(store.data["security"]["mobile_pin_hash"]),
         "recovery_key_configured": store.has_recovery_key(),
+        "recovery_key_generated_at": store.data["security"].get("recovery_key_generated_at", ""),
     }
 
     try:

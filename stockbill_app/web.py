@@ -359,6 +359,7 @@ def make_handler(store):
                                 store.update_account(email, password)
                                 created_recovery_key = store.rotate_recovery_key()
                                 store.info["recovery_key_configured"] = True
+                                store.info["recovery_key_generated_at"] = store.data["security"].get("recovery_key_generated_at", "")
                             else:
                                 security = store.data["security"]
                                 if (
@@ -415,6 +416,7 @@ def make_handler(store):
                         next_recovery_key = store.rotate_recovery_key()
                         store.info["account_email"] = email
                         store.info["recovery_key_configured"] = True
+                        store.info["recovery_key_generated_at"] = store.data["security"].get("recovery_key_generated_at", "")
                         desktop_sessions.clear()
                         session_token = desktop_sessions.create()
                     auth_limiter.reset("desktop", client_ip)
@@ -581,11 +583,14 @@ def make_handler(store):
                         ):
                             raise ApiError(401, "Current password is incorrect")
                         recovery_key = store.rotate_recovery_key()
+                        generated_at = store.data["security"].get("recovery_key_generated_at", "")
                         store.info["recovery_key_configured"] = True
+                        store.info["recovery_key_generated_at"] = generated_at
                     store.log_activity("security", "Recovery key generated", store.info.get("account_email", ""), 200)
                     return self._json(200, {
                         "recovery_key": recovery_key,
                         "recovery_key_configured": True,
+                        "recovery_key_generated_at": generated_at,
                     })
                 if method == "GET" and path == "/api/mobile-access-qr":
                     lan_url = store.info.get("lan_url")

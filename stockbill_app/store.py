@@ -42,6 +42,7 @@ class Store:
                 "account_email": "", "account_password_salt": "", "account_password_hash": "",
                 "mobile_pin_salt": "", "mobile_pin_hash": "",
                 "recovery_key_salt": "", "recovery_key_hash": "",
+                "recovery_key_generated_at": "",
             },
             "products": [],
             "customers": [],
@@ -290,6 +291,7 @@ class Store:
             security = self.data["security"]
             security["recovery_key_salt"] = salt.hex()
             security["recovery_key_hash"] = password_digest(normalized, salt).hex()
+            security["recovery_key_generated_at"] = now()
             self._commit()
         return key
 

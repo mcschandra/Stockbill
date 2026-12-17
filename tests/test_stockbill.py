@@ -223,8 +223,10 @@ class StoreTests(unittest.TestCase):
 
     def test_recovery_key_rotation_and_verification(self):
         self.assertFalse(self.store.has_recovery_key())
+        self.assertEqual(self.store.data["security"]["recovery_key_generated_at"], "")
         k1 = self.store.rotate_recovery_key()
         self.assertTrue(self.store.has_recovery_key())
+        self.assertRegex(self.store.data["security"]["recovery_key_generated_at"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
         self.assertRegex(k1, r"^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$")
         self.assertTrue(self.store.verify_recovery_key(k1))
         self.assertTrue(self.store.verify_recovery_key(k1.replace("-", "").lower()))
@@ -422,6 +424,11 @@ class HttpApiTests(unittest.TestCase):
         self.assertEqual(st, 200)
         key2 = rotated["recovery_key"]
         self.assertNotEqual(key1, key2)
+        self.assertRegex(rotated["recovery_key_generated_at"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+
+        st, _, info = self.request("GET", "/api/info", headers={"X-Session-Token": old_token})
+        self.assertEqual(st, 200)
+        self.assertEqual(info["recovery_key_generated_at"], rotated["recovery_key_generated_at"])
 
         # Previous key is rejected; valid normalized key resets password, clears old sessions, and rotates key
         st, _, _ = self.request("POST", "/api/reset-password", {
